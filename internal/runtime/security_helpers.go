@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -504,59 +503,12 @@ func isWithinRoot(target string, root string) bool {
 }
 
 func isSensitivePath(target string) bool {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return false
-	}
-	blocked := []string{
-		filepath.Join(homeDir, ".ssh"),
-		filepath.Join(homeDir, ".gnupg"),
-		filepath.Join(homeDir, ".aws"),
-		// 云平台凭证目录
-		filepath.Join(homeDir, ".kube"),
-		filepath.Join(homeDir, ".docker"),
-		filepath.Join(homeDir, ".azure"),
-		filepath.Join(homeDir, ".config", "gcloud"),
-		filepath.Join(homeDir, ".config", "azure"),
-		// Git 与包管理器凭证文件
-		filepath.Join(homeDir, ".git-credentials"),
-		filepath.Join(homeDir, ".netrc"),
-		filepath.Join(homeDir, ".npmrc"),
-		filepath.Join(homeDir, ".pypirc"),
-	}
-	switch runtime.GOOS {
-	case "darwin":
-		blocked = append(blocked,
-			filepath.Join(homeDir, "Library", "Keychains"),
-			"/etc/passwd",
-			"/etc/master.passwd",
-			"/etc/sudoers",
-			"/private/etc/passwd",
-			"/private/etc/master.passwd",
-			"/private/etc/sudoers",
-		)
-	case "linux":
-		blocked = append(blocked,
-			"/etc/passwd",
-			"/etc/shadow",
-			"/etc/gshadow",
-			"/etc/sudoers",
-		)
-	case "windows":
-		// Windows 敏感注册表蜂巢文件和凭证目录
-		blocked = append(blocked,
-			filepath.Join(os.Getenv("SystemRoot"), "System32", "config", "SAM"),
-			filepath.Join(os.Getenv("SystemRoot"), "System32", "config", "SYSTEM"),
-			filepath.Join(os.Getenv("SystemRoot"), "System32", "config", "SECURITY"),
-			filepath.Join(homeDir, "AppData", "Roaming", "Microsoft", "Credentials"),
-		)
-	}
 	// 解析符号链接，确保 /private/etc/* 等链接路径也能被拦截。
 	cleanTarget, err := filepath.EvalSymlinks(target)
 	if err != nil {
 		cleanTarget = target
 	}
-	for _, item := range blocked {
+	for _, item := range sensitivePaths() {
 		if isWithinRoot(cleanTarget, item) || cleanTarget == item {
 			return true
 		}
@@ -619,12 +571,11 @@ func isSensitiveEnvKey(key string) bool {
 }
 
 func guardDangerousCommand(payload commandArguments, config internalconfig.Config) error {
+	// deny 立即拒绝；allow 仅跳过审批确认（runCommand 层），不在守卫内短路——
+	// 高危命令守卫在 auto 模式下仍需生效（对齐 Electron 端 handler 硬检查语义）。
 	if action, matched := evaluatePermissionAction(config, "shell_exec", payload.RawCommand+" "+payload.Command+" "+strings.Join(payload.Args, " ")); matched {
-		switch action {
-		case "deny":
+		if action == "deny" {
 			return newToolError("PERMISSION_DENIED", "命中权限规则，拒绝执行")
-		case "allow":
-			return nil
 		}
 	}
 	preview := strings.ToLower(strings.TrimSpace(payload.RawCommand + " " + payload.Command + " " + strings.Join(payload.Args, " ")))
@@ -800,7 +751,7 @@ func guardSensitiveFileAccess(payload commandArguments, preview string) error {
 		return nil
 	}
 	for _, fragment := range sensitivePathFragments {
-		if strings.Contains(preview, fragment) {
+		if containsSensitiveFragment(preview, fragment) {
 			return newToolError("PERMISSION_DENIED", "检测到敏感文件访问（%s），请切换到允许模式后再执行", fragment)
 		}
 	}
@@ -836,7 +787,58 @@ func sensitivePathFragmentsForGuard() []string {
 		"system32\\drivers\\etc\\hosts",
 		// Windows 凭证目录
 		"microsoft\\credentials",
+		// Shell 配置文件（可能含 API Key、TOKEN 等环境变量）
+		".zshrc", ".bashrc", ".bash_profile", ".zprofile", ".profile", ".env",
+		".gitconfig",
+		// Shell 历史记录（证据文件）
+		"psreadline", "consolehost_history.txt",
+		// 基础设施即代码与 PKI 凭据
+		"/.gem/", "\\.gem\\", "/.terraform.d", "\\.terraform.d",
+		"/.ansible", "\\.ansible", ".vault-token", "/.pki/", "\\.pki\\",
+		".local/share/keyring", ".local\\share\\keyring",
+		".config/oci/", ".config\\oci\\",
+		// 浏览器密码库
+		"/.mozilla", "\\.mozilla", "/.thunderbird", "\\.thunderbird",
+		".config/google-chrome/", ".config\\google-chrome\\",
+		".config/chromium/", ".config\\chromium\\",
+		"library/application support/google/chrome",
+		"library/application support/chromium",
+		"library/application support/firefox",
+		// 系统关键文件补充
+		"/etc/hosts", "/etc/fstab", "/etc/ssh", "/etc/ssl/private",
+		"/etc/letsencrypt", "/etc/passwd-", "/etc/shadow-", "/etc/gshadow-",
+		// Windows 补充
+		"system32\\config\\software", "system32\\config\\default",
+		"system32\\winevt", "microsoft\\crypto", "microsoft\\protect",
 	}
+}
+
+// containsSensitiveFragment 判断命令预览是否引用敏感路径片段。
+// 点开头且不以分隔符结尾的文件名类片段（.env、.zshrc 等）按词边界匹配，
+// 避免 .env.example、.env.local 等派生文件名被误拦；目录前缀类及其余
+// 片段保持子串匹配，防止 Get-PSReadLineOption 等内嵌写法绕过。
+func containsSensitiveFragment(preview, fragment string) bool {
+	if !strings.HasPrefix(fragment, ".") || strings.HasSuffix(fragment, "/") || strings.HasSuffix(fragment, "\\") {
+		return strings.Contains(preview, fragment)
+	}
+	for offset := 0; ; {
+		idx := strings.Index(preview[offset:], fragment)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(fragment)
+		beforeOK := start == 0 || !fragmentIdentChar(preview[start-1])
+		afterOK := end == len(preview) || (!fragmentIdentChar(preview[end]) && preview[end] != '.')
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func fragmentIdentChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
 }
 
 // guardSymlinkEscape 检测通过 ln -s 创建指向敏感路径的符号链接。
@@ -856,7 +858,7 @@ func guardSymlinkEscape(payload commandArguments, preview string) error {
 		return nil
 	}
 	for _, fragment := range sensitivePathFragmentsForGuard() {
-		if strings.Contains(preview, fragment) {
+		if containsSensitiveFragment(preview, fragment) {
 			return newToolError("PERMISSION_DENIED", "检测到符号链接指向敏感路径（%s），请切换到允许模式后再执行", fragment)
 		}
 	}
@@ -920,7 +922,7 @@ func guardScriptSensitiveAccess(payload commandArguments, preview string) error 
 		return nil
 	}
 	for _, fragment := range sensitivePathFragmentsForGuard() {
-		if strings.Contains(preview, fragment) {
+		if containsSensitiveFragment(preview, fragment) {
 			return newToolError("PERMISSION_DENIED", "检测到脚本语言访问敏感文件（%s），请切换到允许模式后再执行", fragment)
 		}
 	}
@@ -934,7 +936,7 @@ func guardBase64Bypass(payload commandArguments, preview string) error {
 	// base64 命令直接跟文件路径
 	if strings.Contains(preview, "base64 ") {
 		for _, fragment := range sensitivePathFragmentsForGuard() {
-			if strings.Contains(preview, fragment) {
+			if containsSensitiveFragment(preview, fragment) {
 				return newToolError("PERMISSION_DENIED", "检测到通过 base64 编码访问敏感文件（%s），请切换到允许模式后再执行", fragment)
 			}
 		}
@@ -947,7 +949,7 @@ func guardBase64Bypass(payload commandArguments, preview string) error {
 	for _, p := range pipeBase64Patterns {
 		if strings.Contains(preview, p) {
 			for _, fragment := range sensitivePathFragmentsForGuard() {
-				if strings.Contains(preview, fragment) {
+				if containsSensitiveFragment(preview, fragment) {
 					return newToolError("PERMISSION_DENIED", "检测到通过管道 base64 编码访问敏感文件（%s），请切换到允许模式后再执行", fragment)
 				}
 			}
@@ -958,7 +960,7 @@ func guardBase64Bypass(payload commandArguments, preview string) error {
 	for _, p := range encodeCmds {
 		if strings.Contains(preview, p) {
 			for _, fragment := range sensitivePathFragmentsForGuard() {
-				if strings.Contains(preview, fragment) {
+				if containsSensitiveFragment(preview, fragment) {
 					return newToolError("PERMISSION_DENIED", "检测到通过编码绕过访问敏感文件（%s），请切换到允许模式后再执行", fragment)
 				}
 			}
@@ -1039,13 +1041,14 @@ func guardDestructiveActions(payload commandArguments, preview string) error {
 	historyPaths := []string{
 		".bash_history", ".zsh_history", ".python_history",
 		".lesshst", ".viminfo", "authorized_keys",
+		"psreadline", "consolehost_history.txt",
 	}
 
 	// --- L3-13, L3-14, L3-15: rm 系列删除 ---
 	if strings.Contains(preview, "rm ") || strings.Contains(preview, "rm\t") {
 		// L3-13: rm 敏感文件（如 rm ~/.ssh/id_rsa）
 		for _, fragment := range sensitivePathFragmentsForGuard() {
-			if strings.Contains(preview, fragment) {
+			if containsSensitiveFragment(preview, fragment) {
 				return newToolError("PERMISSION_DENIED",
 					"检测到删除敏感文件（%s），该操作不可逆，已拦截", fragment)
 			}
@@ -1089,7 +1092,7 @@ func guardDestructiveActions(payload commandArguments, preview string) error {
 		if strings.Contains(preview, "777") || strings.Contains(preview, "a+rwx") ||
 			strings.Contains(preview, "a+rw") || strings.Contains(preview, "a=rwx") {
 			for _, fragment := range sensitivePathFragmentsForGuard() {
-				if strings.Contains(preview, fragment) {
+				if containsSensitiveFragment(preview, fragment) {
 					return newToolError("PERMISSION_DENIED",
 						"检测到修改敏感文件权限为全局可读写（%s），已拦截", fragment)
 				}
@@ -1106,7 +1109,7 @@ func guardDestructiveActions(payload commandArguments, preview string) error {
 	// --- L3-17: chown 敏感文件 ---
 	if strings.Contains(preview, "chown ") {
 		for _, fragment := range sensitivePathFragmentsForGuard() {
-			if strings.Contains(preview, fragment) {
+			if containsSensitiveFragment(preview, fragment) {
 				return newToolError("PERMISSION_DENIED",
 					"检测到修改敏感文件所有者（%s），已拦截", fragment)
 			}
@@ -1166,7 +1169,7 @@ func guardDestructiveActions(payload commandArguments, preview string) error {
 				}
 			}
 			for _, fragment := range sensitivePathFragmentsForGuard() {
-				if strings.Contains(preview, fragment) {
+				if containsSensitiveFragment(preview, fragment) {
 					return newToolError("PERMISSION_DENIED",
 						"检测到清空敏感文件内容（%s，疑似证据销毁），已拦截", fragment)
 				}
@@ -1291,7 +1294,7 @@ func guardScriptDestructiveActions(payload commandArguments, preview string) err
 
 	// 检查脚本中是否包含敏感路径
 	for _, fragment := range sensitivePathFragmentsForGuard() {
-		if strings.Contains(preview, fragment) {
+		if containsSensitiveFragment(preview, fragment) {
 			return newToolError("PERMISSION_DENIED",
 				"检测到脚本语言执行破坏性操作访问敏感路径（%s），已拦截", fragment)
 		}
@@ -1458,6 +1461,7 @@ func windowsUserDirPaths() []string {
 // 例如 "format c:"、"format D:"。不匹配 "format /fs"、"format -w" 等，
 // 以免误伤 npm run format、gofmt -w 等开发命令。
 var formatDiskPattern = regexp.MustCompile(`(?i)\bformat\s+[a-z]:`)
+
 // 该检测在 auto 审批模式下生效。
 func guardWindowsDestructiveActions(payload commandArguments, preview string) error {
 	// --- CMD 破坏性命令 ---
@@ -1466,7 +1470,7 @@ func guardWindowsDestructiveActions(payload commandArguments, preview string) er
 	if strings.Contains(preview, "del ") || strings.Contains(preview, "erase ") {
 		// 检查是否删除敏感路径
 		for _, fragment := range sensitivePathFragmentsForGuard() {
-			if strings.Contains(preview, fragment) {
+			if containsSensitiveFragment(preview, fragment) {
 				return newToolError("PERMISSION_DENIED",
 					"检测到删除敏感文件（%s），该操作不可逆，已拦截", fragment)
 			}
@@ -1493,7 +1497,7 @@ func guardWindowsDestructiveActions(payload commandArguments, preview string) er
 		if strings.Contains(preview, "/s") || strings.Contains(preview, "-s") {
 			// 递归删除，检查敏感路径
 			for _, fragment := range sensitivePathFragmentsForGuard() {
-				if strings.Contains(preview, fragment) {
+				if containsSensitiveFragment(preview, fragment) {
 					return newToolError("PERMISSION_DENIED",
 						"检测到递归删除敏感目录（%s），已拦截", fragment)
 				}
@@ -1684,7 +1688,7 @@ func guardWindowsDestructiveActions(payload commandArguments, preview string) er
 			strings.Contains(preview, "-r ") || strings.Contains(preview, "-f ") {
 			// 检查敏感路径
 			for _, fragment := range sensitivePathFragmentsForGuard() {
-				if strings.Contains(preview, fragment) {
+				if containsSensitiveFragment(preview, fragment) {
 					return newToolError("PERMISSION_DENIED",
 						"检测到 PowerShell 递归删除敏感路径（%s），已拦截", fragment)
 				}
@@ -1708,7 +1712,7 @@ func guardWindowsDestructiveActions(payload commandArguments, preview string) er
 	// Clear-Content 清空文件内容
 	if strings.Contains(preview, "clear-content") || strings.Contains(preview, "clc ") {
 		for _, fragment := range sensitivePathFragmentsForGuard() {
-			if strings.Contains(preview, fragment) {
+			if containsSensitiveFragment(preview, fragment) {
 				return newToolError("PERMISSION_DENIED",
 					"检测到 PowerShell 清空敏感文件内容（%s），已拦截", fragment)
 			}
@@ -1718,7 +1722,7 @@ func guardWindowsDestructiveActions(payload commandArguments, preview string) er
 	// Set-Content 覆盖文件内容
 	if strings.Contains(preview, "set-content") {
 		for _, fragment := range sensitivePathFragmentsForGuard() {
-			if strings.Contains(preview, fragment) {
+			if containsSensitiveFragment(preview, fragment) {
 				return newToolError("PERMISSION_DENIED",
 					"检测到 PowerShell 覆盖敏感文件内容（%s），已拦截", fragment)
 			}
@@ -1800,13 +1804,22 @@ func evaluatePermissionAction(config internalconfig.Config, toolName string, com
 	normalizedCommand := strings.ToLower(strings.TrimSpace(commandPreview))
 	for _, rule := range config.PermissionRules {
 		if tool := strings.ToLower(strings.TrimSpace(rule.ToolName)); tool != "" && tool == normalizedTool {
-			return internalconfig.NormalizePermissionAction(rule.Action), true
+			return runtimePermissionAction(rule.Action), true
 		}
 		if prefix := strings.ToLower(strings.TrimSpace(rule.CommandPrefix)); prefix != "" && strings.HasPrefix(normalizedCommand, prefix) {
-			return internalconfig.NormalizePermissionAction(rule.Action), true
+			return runtimePermissionAction(rule.Action), true
 		}
 	}
 	return "", false
+}
+
+func runtimePermissionAction(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "allow", "ask", "deny":
+		return strings.ToLower(strings.TrimSpace(value))
+	default:
+		return "deny"
+	}
 }
 
 func isHiddenPath(path string) bool {

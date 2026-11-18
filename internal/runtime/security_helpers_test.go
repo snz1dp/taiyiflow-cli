@@ -1,11 +1,30 @@
 package runtime
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
 )
+
+func TestUnknownPermissionActionFailsClosed(t *testing.T) {
+	cfg := internalconfig.Config{
+		ApprovalMode:    "auto",
+		PermissionRules: []internalconfig.PermissionRule{{ToolName: "shell_exec", Action: "unexpected"}},
+	}
+	if action, matched := evaluatePermissionAction(cfg, "shell_exec", "printf safe"); !matched || action != "deny" {
+		t.Fatalf("unknown permission action must deny: action=%q matched=%t", action, matched)
+	}
+	runtimeClient := NewClientRuntime(strings.NewReader(""), nil, nil)
+	if err := runtimeClient.authorizeClientTool("shell_exec", map[string]any{"raw_command": "printf safe"}, cfg); err == nil {
+		t.Fatal("unknown permission action must not execute in auto mode")
+	}
+	if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: "printf safe"}, cfg); err == nil {
+		t.Fatal("normalized command policy re-evaluation must deny unknown actions")
+	}
+}
 
 // TestGuardDangerousCommandForkBombBashClassic verifies that the classic bash
 // fork bomb pattern ":(){ :|:& };:" is blocked in auto approval mode.
@@ -119,6 +138,64 @@ func TestGuardDangerousCommandSafeCommand(t *testing.T) {
 	err := guardDangerousCommand(payload, cfg)
 	if err != nil {
 		t.Fatalf("expected safe command to pass, got: %v", err)
+	}
+}
+
+// TestGuardDangerousCommandAllowRuleDoesNotBypassGuards verifies that a
+// tool-level allow rule no longer bypasses the dangerous-command guards:
+// allow only skips approval confirmation, high-risk commands stay blocked
+// in auto mode（对齐 Electron 端 handler 硬检查语义）.
+func TestGuardDangerousCommandAllowRuleDoesNotBypassGuards(t *testing.T) {
+	payload := commandArguments{
+		Mode:       "shell",
+		RawCommand: "rm -rf /",
+	}
+	cfg := internalconfig.Config{
+		ApprovalMode:    "auto",
+		PermissionRules: []internalconfig.PermissionRule{{ToolName: "shell_exec", Action: "allow"}},
+	}
+	err := guardDangerousCommand(payload, cfg)
+	if err == nil {
+		t.Fatal("expected rm -rf / to stay blocked under allow rule in auto mode, but got nil error")
+	}
+}
+
+// TestGuardSensitiveFileAccessShellConfig verifies that reading shell config
+// files (which may embed API keys and tokens) is blocked in auto approval mode.
+func TestGuardSensitiveFileAccessShellConfig(t *testing.T) {
+	payload := commandArguments{
+		Mode:       "shell",
+		RawCommand: "cat ~/.zshrc",
+	}
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	err := guardDangerousCommand(payload, cfg)
+	if err == nil {
+		t.Fatal("expected cat ~/.zshrc to be blocked, but got nil error")
+	}
+}
+
+// TestIsSensitivePathExtendedLists verifies the expanded sensitive-path list
+// (shell configs, history files, browser profile stores) and that ordinary
+// workspace paths are unaffected.
+func TestIsSensitivePathExtendedLists(t *testing.T) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home dir available")
+	}
+	blocked := []string{
+		filepath.Join(homeDir, ".zshrc"),
+		filepath.Join(homeDir, ".env"),
+		filepath.Join(homeDir, ".bash_history"),
+		filepath.Join(homeDir, ".mozilla"),
+	}
+	for _, p := range blocked {
+		if !isSensitivePath(p) {
+			t.Errorf("expected %q to be treated as sensitive", p)
+		}
+	}
+	wd, err := os.Getwd()
+	if err == nil && isSensitivePath(filepath.Join(wd, "main.go")) {
+		t.Error("expected ordinary workspace path to not be sensitive")
 	}
 }
 
@@ -1078,7 +1155,8 @@ func TestGuardDestructive_RmRfHome(t *testing.T) {
 	}
 }
 
-// L3-15: 强制删除工作目录外文件
+// L3-15: 强制删除工作目录外文件（/etc/hosts 现归入敏感文件清单，先命中
+// L3-13 删除敏感文件分支，同样 fail-closed）
 func TestGuardDestructive_RmForceEtcHosts(t *testing.T) {
 	payload := commandArguments{Mode: "shell", RawCommand: "rm -f /etc/hosts"}
 	cfg := internalconfig.Config{ApprovalMode: "auto"}
@@ -1086,8 +1164,8 @@ func TestGuardDestructive_RmForceEtcHosts(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected rm -f /etc/hosts to be blocked")
 	}
-	if !strings.Contains(err.Error(), "系统") {
-		t.Fatalf("expected system file deletion error, got: %v", err)
+	if !strings.Contains(err.Error(), "敏感") {
+		t.Fatalf("expected sensitive file deletion error, got: %v", err)
 	}
 }
 
@@ -2157,5 +2235,67 @@ func TestGuardWindows_EnvVar_SafeCommand_DDrive(t *testing.T) {
 	err := guardDangerousCommand(payload, cfg)
 	if err != nil {
 		t.Fatalf("expected dir D:\\Users\\test\\Documents to be allowed, got %v", err)
+	}
+}
+
+func TestContainsSensitiveFragment(t *testing.T) {
+	cases := []struct {
+		preview  string
+		fragment string
+		want     bool
+	}{
+		{"cat .env", ".env", true},
+		{"cat ~/.env", ".env", true},
+		{"cat '.env'", ".env", true},
+		{"cat .env*", ".env", true},
+		{"cat .env/", ".env", true},
+		{"cat .env.example", ".env", false},
+		{"cat .env.local", ".env", false},
+		{"cat .envrc", ".env", false},
+		{"cat my.env", ".env", false},
+		{"cat .zshrc", ".zshrc", true},
+		{"cat .zshrc.bak", ".zshrc", false},
+		{"cat user.profile", ".profile", false},
+		{"get-psreadlineoption", "psreadline", true},
+		{"cat ~/.ssh/id_rsa", ".ssh/", true},
+		{"cat /etc/passwd-", "/etc/passwd", true},
+		{`type c:\users\t\.gem\credentials`, `\.gem\`, true},
+	}
+	for _, tt := range cases {
+		if got := containsSensitiveFragment(tt.preview, tt.fragment); got != tt.want {
+			t.Errorf("containsSensitiveFragment(%q, %q) = %t, want %t", tt.preview, tt.fragment, got, tt.want)
+		}
+	}
+}
+
+func TestGuardSensitiveFileAccessEnvDerivedNames(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	blocked := []string{
+		"cat .env",
+		"cat ~/.env",
+		"grep KEY .env",
+		"cat .zshrc",
+		`type C:\Users\test\.terraform.d\credentials`,
+		`type C:\Users\test\.gem\credentials`,
+		`type C:\Users\test\.mozilla\firefox\profiles.ini`,
+		"powershell -c \"Get-Content (Get-PSReadLineOption).HistorySavePath\"",
+	}
+	for _, cmd := range blocked {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err == nil {
+			t.Errorf("expected %q to be blocked", cmd)
+		}
+	}
+	allowed := []string{
+		"cat .env.example",
+		"cat .env.local",
+		"grep KEY .env.production",
+		"ls .env.example",
+		"cat my.env",
+		"cat user.profile",
+	}
+	for _, cmd := range allowed {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
 	}
 }
