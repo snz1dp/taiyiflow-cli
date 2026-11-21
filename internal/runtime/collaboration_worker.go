@@ -56,6 +56,20 @@ const (
 // errWorkerKicked 是哨兵错误，表示协同驻留进程被管理员踢下线，禁止自动重连。
 var errWorkerKicked = errors.New("被管理员踢下线，停止重连")
 
+// workerLicenseTerminalLimitError 表示平台全局在线终端数已达授权上限
+// （error_code=license_terminal_limit）。这是容量类拒绝而非故障：
+// 不退出进程，改用慢速重连等待其他终端下线释放名额。
+type workerLicenseTerminalLimitError struct {
+	message string
+}
+
+func (e *workerLicenseTerminalLimitError) Error() string {
+	return e.message
+}
+
+// licenseTerminalLimitReconnectDelay 终端数超限时的慢速重连间隔下限。
+const licenseTerminalLimitReconnectDelay = 60 * time.Second
+
 type CollaborationWorkerOptions struct {
 	RecentTaskLimit int
 	MaxConcurrency  int
@@ -198,6 +212,7 @@ func (w *collaborationWorker) run(ctx context.Context) error {
 			return err
 		}
 		err := w.runConnection(ctx)
+		reconnectDelay := w.options.ReconnectDelay
 		if err == nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -209,10 +224,19 @@ func (w *collaborationWorker) run(ctx context.Context) error {
 			w.logf("协同驻留进程被踢下线，停止重连")
 			return err
 		} else {
-			w.logf("协同驻留进程连接中断: %v", err)
+			var limitErr *workerLicenseTerminalLimitError
+			if errors.As(err, &limitErr) {
+				// 平台在线终端数达授权上限：慢速重连等待名额释放，不退出进程。
+				if reconnectDelay < licenseTerminalLimitReconnectDelay {
+					reconnectDelay = licenseTerminalLimitReconnectDelay
+				}
+				w.logf("协同驻留进程被授权终端数上限拒绝: %v，%s 后重试", err, reconnectDelay)
+			} else {
+				w.logf("协同驻留进程连接中断: %v", err)
+			}
 		}
 		// 修复：使用 NewTimer 替代 time.After，避免 ctx 先触发时定时器泄漏
-		reconnectTimer := time.NewTimer(w.options.ReconnectDelay)
+		reconnectTimer := time.NewTimer(reconnectDelay)
 		select {
 		case <-ctx.Done():
 			reconnectTimer.Stop()
@@ -307,11 +331,16 @@ func (w *collaborationWorker) handleServerEnvelope(ctx context.Context, conn net
 		}
 	case collaborationEventConnectionError:
 		message := "服务端返回连接错误"
+		errorCode := ""
 		if len(envelope.Payload) > 0 {
 			var payload map[string]any
 			if err := json.Unmarshal(envelope.Payload, &payload); err == nil {
 				message = firstNonEmptySubtask(strings.TrimSpace(stringValue(payload["message"])), message)
+				errorCode = strings.TrimSpace(stringValue(payload["error_code"]))
 			}
+		}
+		if provider.IsLicenseTerminalLimitCode(errorCode) {
+			return false, &workerLicenseTerminalLimitError{message: message}
 		}
 		return false, fmt.Errorf("%s", message)
 	case collaborationEventConnectionKicked:

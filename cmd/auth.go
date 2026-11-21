@@ -16,6 +16,7 @@ import (
 	"time"
 
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
+	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/provider"
 	providerclient "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/provider/taiyiflow"
 )
 
@@ -370,6 +371,10 @@ func shouldAttemptPersistentLogin(config internalconfig.Config, err error) bool 
 }
 
 func shouldClearPersistentLogin(err error) bool {
+	// 授权硬限制 403 与登录态无关，不清理持久令牌。
+	if provider.IsLicenseRestrictionError(err) {
+		return false
+	}
 	var authErr *providerclient.AuthError
 	if errors.As(err, &authErr) {
 		if authErr.StatusCode == httpStatusUnauthorized || authErr.StatusCode == httpStatusForbidden {
@@ -398,6 +403,14 @@ func isPublicUserScope(scope string) bool {
 var errPublicUserBlocked = errors.New("请在微信端搜索太乙智启小程序并注册申请帐号后重试。")
 
 func isAuthenticationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// 平台授权硬限制（到期/未生效/终端数超限）同样返回 403，但与登录态无关，
+	// 不应触发持久令牌刷新或清理登录态。
+	if provider.IsLicenseRestrictionError(err) {
+		return false
+	}
 	message := strings.ToLower(strings.TrimSpace(err.Error()))
 	if message == "" {
 		return false
