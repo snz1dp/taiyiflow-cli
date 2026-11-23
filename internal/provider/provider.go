@@ -197,6 +197,8 @@ type ServiceConfig struct {
 	// MaxParallelismSubtask 是服务端下发的子智能体最大并发数约束。
 	// nil 表示服务端未下发；0 表示禁用子智能体；>0 时作为本地配置的上限。
 	MaxParallelismSubtask *int
+	// License 是平台授权摘要，仅用于展示与预提示；旧后端不下发时为 nil。
+	License *ServiceLicense
 }
 
 type KnowledgeBaseSummary struct {

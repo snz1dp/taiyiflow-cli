@@ -80,6 +80,8 @@ type Snapshot struct {
 	FileCapabilities              []FileCapability
 	InputFiles                    []string
 	RequestStats                  *RequestMetrics
+	// LicenseNotice 授权预提示文案（到期/临期），仅展示用，实际限制由服务端强制执行。
+	LicenseNotice string
 }
 
 type HistoryEntry struct {
@@ -6655,6 +6657,9 @@ func buildBackendStatusEntries(snapshot Snapshot) []entry {
 		return []entry{{role: "error", content: message}}
 	}
 	if snapshot.BackendAvailable {
+		if notice := strings.TrimSpace(snapshot.LicenseNotice); notice != "" {
+			return []entry{{role: "error", content: notice}}
+		}
 		return nil
 	}
 	message := "当前无法连接服务端，已进入只读模式。"

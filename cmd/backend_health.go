@@ -10,6 +10,8 @@ import (
 	"time"
 
 	providerclient "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/provider/taiyiflow"
+
+	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/provider"
 )
 
 type backendStatus struct {
@@ -72,6 +74,12 @@ func explainBackendFailure(err error) string {
 	case strings.Contains(message, "401"), strings.Contains(message, "unauthorized"):
 		return "请重新登录太乙智启服务"
 	case strings.Contains(message, "403"), strings.Contains(message, "forbidden"):
+		// 授权硬限制 403 优先透传服务端拒绝文案，避免误报为账号权限问题。
+		if provider.IsLicenseRestrictionError(err) {
+			if detail := extractBackendFailureDetail(err); detail != "" {
+				return detail
+			}
+		}
 		return "当前账号无权访问太乙智启服务"
 	case strings.Contains(message, "404"):
 		return "太乙智启服务地址不正确"
@@ -140,6 +148,12 @@ func normalizeStreamEventError(raw any) error {
 	message := strings.TrimSpace(fmt.Sprintf("%v", raw))
 	if message == "" || message == "<nil>" {
 		return fmt.Errorf("服务端请求失败，请稍后重试")
+	}
+
+	// 平台授权硬限制拒绝（到期/未生效/终端数超限）：直接透传服务端文案，
+	// 不做网络重试归类，避免无意义的自动重试。
+	if provider.IsLicenseRestrictionError(errors.New(message)) {
+		return fmt.Errorf("%s", message)
 	}
 
 	lowerMessage := strings.ToLower(message)

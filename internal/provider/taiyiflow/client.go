@@ -188,6 +188,38 @@ type serviceConfigResponse struct {
 	StreamProtocol         string                      `json:"stream_protocol"`
 	// MaxParallelismSubtask 使用指针类型区分"未下发"（nil）与"下发 0"（禁用）
 	MaxParallelismSubtask *int `json:"max_parallelism_subtask,omitempty"`
+	// License 平台授权摘要；旧后端不返回该字段时为 nil。
+	License *serviceLicenseResponse `json:"license,omitempty"`
+}
+
+// serviceLicenseResponse 对应后台 schemas.py 的 LicenseConfig。
+// 后台 datetime 序列化可能不带时区后缀（如 2026-01-01T00:00:00），
+// 因此时间字段先按字符串接收再宽松解析。
+type serviceLicenseResponse struct {
+	StartTime     string `json:"start_time"`
+	EndTime       string `json:"end_time"`
+	UserLimit     int    `json:"user_limit"`
+	UserCount     int    `json:"user_count"`
+	TerminalLimit int    `json:"terminal_limit"`
+	Expired       bool   `json:"expired"`
+}
+
+// parseLicenseTime 宽松解析授权时间：优先 RFC3339，回退无时区格式（按本地时区解释）。
+// 解析失败返回 nil，视为未知时间，不影响其余授权字段。
+func parseLicenseTime(value string) *time.Time {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return &parsed
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05.999999", "2006-01-02T15:04:05", "2006-01-02"} {
+		if parsed, err := time.ParseInLocation(layout, trimmed, time.Local); err == nil {
+			return &parsed
+		}
+	}
+	return nil
 }
 
 type versionInfoResponse struct {
@@ -1303,6 +1335,18 @@ func (c *Client) GetServiceConfig(ctx context.Context) (*provider.ServiceConfig,
 	c.serverStreamProtocol = serverStreamProtocol
 	c.streamProtocolMu.Unlock()
 
+	var license *provider.ServiceLicense
+	if payload.License != nil {
+		license = &provider.ServiceLicense{
+			StartTime:     parseLicenseTime(payload.License.StartTime),
+			EndTime:       parseLicenseTime(payload.License.EndTime),
+			UserLimit:     payload.License.UserLimit,
+			UserCount:     payload.License.UserCount,
+			TerminalLimit: payload.License.TerminalLimit,
+			Expired:       payload.License.Expired,
+		}
+	}
+
 	return &provider.ServiceConfig{
 		FeatureFlags: provider.ServiceFeatureFlags{
 			TextToSpeech:    payload.FeatureFlags.TextToSpeech,
@@ -1320,6 +1364,7 @@ func (c *Client) GetServiceConfig(ctx context.Context) (*provider.ServiceConfig,
 		LoopDecideFlowID:       strings.TrimSpace(payload.LoopDecideFlowID),
 		StreamProtocol:         serverStreamProtocol,
 		MaxParallelismSubtask:  payload.MaxParallelismSubtask,
+		License:                license,
 	}, nil
 }
 
@@ -2654,7 +2699,7 @@ func readSSE(ctx context.Context, reader io.Reader, output chan<- provider.Strea
 }
 
 func readHTTPError(prefix string, response *http.Response) error {
-	content, _ := io.ReadAll(response.Body)
+	content, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 	message := strings.TrimSpace(string(content))
 	if message == "" {
 		message = response.Status

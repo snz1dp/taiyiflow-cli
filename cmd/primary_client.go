@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -33,6 +34,19 @@ const (
 	defaultPrimaryReconnectDelay = 3 * time.Second
 	defaultPrimaryPingInterval   = 45 * time.Second
 )
+
+// licenseTerminalLimitError 表示长连接被平台全局在线终端数上限拒绝
+// （error_code=license_terminal_limit）。容量类拒绝而非故障：慢速重连等待名额释放。
+type licenseTerminalLimitError struct {
+	message string
+}
+
+func (e *licenseTerminalLimitError) Error() string {
+	return e.message
+}
+
+// licenseTerminalLimitReconnectDelay 平台在线终端数达授权上限时的慢速重连间隔下限。
+const licenseTerminalLimitReconnectDelay = 60 * time.Second
 
 type primaryClientEnvelope struct {
 	Type    string          `json:"type"`
@@ -158,6 +172,7 @@ func (m *primaryClientManager) Run(ctx context.Context) error {
 			return err
 		}
 		err := m.runConnection(ctx)
+		reconnectDelay := m.reconnectDelay
 		if err == nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -165,12 +180,21 @@ func (m *primaryClientManager) Run(ctx context.Context) error {
 		} else if ctx.Err() != nil {
 			return ctx.Err()
 		} else {
-			m.logf("主 CLI 长连接中断: %v", err)
+			var limitErr *licenseTerminalLimitError
+			if errors.As(err, &limitErr) {
+				// 平台在线终端数达授权上限：慢速重连等待名额释放。
+				if reconnectDelay < licenseTerminalLimitReconnectDelay {
+					reconnectDelay = licenseTerminalLimitReconnectDelay
+				}
+				m.logf("主 CLI 长连接被授权终端数上限拒绝: %v，%s 后重试", err, reconnectDelay)
+			} else {
+				m.logf("主 CLI 长连接中断: %v", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(m.reconnectDelay):
+		case <-time.After(reconnectDelay):
 		}
 	}
 }
@@ -229,13 +253,20 @@ func (m *primaryClientManager) handleServerEnvelope(conn net.Conn, raw []byte) e
 		return nil
 	case primaryClientEventError:
 		message := "服务端返回主 CLI 连接错误"
+		errorCode := ""
 		if len(envelope.Payload) > 0 {
 			payload := map[string]any{}
 			if err := json.Unmarshal(envelope.Payload, &payload); err == nil {
 				if typedMessage, ok := payload["message"].(string); ok && strings.TrimSpace(typedMessage) != "" {
 					message = strings.TrimSpace(typedMessage)
 				}
+				if typedCode, ok := payload["error_code"].(string); ok {
+					errorCode = strings.TrimSpace(typedCode)
+				}
 			}
+		}
+		if provider.IsLicenseTerminalLimitCode(errorCode) {
+			return &licenseTerminalLimitError{message: message}
 		}
 		return fmt.Errorf("%s", message)
 	case primaryClientEventPing:

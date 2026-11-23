@@ -4519,6 +4519,39 @@ func applyServiceConfigToTUISnapshot(snapshot *tui.Snapshot, serviceConfig *prov
 	snapshot.SpeechToTextSupported = serviceConfig.FeatureFlags.SpeechToText
 	snapshot.HumanAIDialogueSystemEnabled = serviceConfig.FeatureFlags.HumanAIDialogue
 	refreshHumanAIDialogueSupport(snapshot)
+	snapshot.LicenseNotice = buildLicenseNotice(serviceConfig.License, time.Now())
+}
+
+// licenseExpiryWarningWindow 授权临期预提示窗口：距服务截止不足 7 天时提示续期。
+const licenseExpiryWarningWindow = 7 * 24 * time.Hour
+
+// buildLicenseNotice 依据 /config 授权摘要生成预提示文案。
+// 仅用于展示与预提示，实际限制由服务端在对话/建连入口强制执行；
+// 旧后端不下发 license（nil）时不提示。
+func buildLicenseNotice(license *provider.ServiceLicense, now time.Time) string {
+	if license == nil {
+		return ""
+	}
+	if license.Expired {
+		if license.StartTime != nil && license.StartTime.After(now) {
+			return fmt.Sprintf(
+				"产品服务授权尚未生效（开始时间 %s），当前对话与智能体执行会被服务端拒绝，请核对授权开始时间。",
+				license.StartTime.Local().Format("2006-01-02 15:04"),
+			)
+		}
+		return "产品服务授权已到期，当前对话与智能体执行会被服务端拒绝，请联系厂商购买授权；录入新授权后立即恢复。"
+	}
+	if license.EndTime != nil {
+		if remaining := license.EndTime.Sub(now); remaining > 0 && remaining <= licenseExpiryWarningWindow {
+			days := int(remaining.Hours()/24) + 1
+			return fmt.Sprintf(
+				"产品服务授权将于 %s 到期（约 %d 天内），到期后对话与智能体执行将被拒绝，请提前联系厂商续期。",
+				license.EndTime.Local().Format("2006-01-02 15:04"),
+				days,
+			)
+		}
+	}
+	return ""
 }
 
 func refreshHumanAIDialogueSupport(snapshot *tui.Snapshot) {
