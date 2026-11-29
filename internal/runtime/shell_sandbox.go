@@ -97,6 +97,12 @@ func resolveShellSandbox(config internalconfig.Config, workDir string) *shellSan
 	}
 }
 
+// shellCommandNotFoundExitCode 是 sh 在 PATH 中找不到命令时的退出码。
+// 沙盒拒绝读取家目录，安装在 ~/.nvm、~/.pyenv 等目录下的工具链在沙盒内会表现为
+// command not found，与真实拼写错误无法区分；auto 模式下统一回退裸跑一次，
+// 由裸跑结果给出真实结论。
+const shellCommandNotFoundExitCode = 127
+
 // isSandboxRuntimeError checks whether an error message indicates a
 // sandbox runtime failure (e.g., sandbox-exec failed to apply the profile,
 // or bwrap failed to set up the namespace). This is used to trigger auto

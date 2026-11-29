@@ -453,10 +453,6 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 					}
 					primaryClient.UpdateSession(sessionState.SessionID)
 				}
-				localConfig, configErr := a.configManager.Load()
-				if configErr != nil {
-					return configErr
-				}
 				// 用户执行引导 channel 在 submitCallback 中排空，确保工具执行期间用户输入的引导能被及时消费。
 				switch event.Type {
 				case provider.EventMessage:
@@ -534,6 +530,10 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 					if metrics := buildTUIStreamStatsMetrics(event.Data); metrics != nil {
 						emit(tui.Event{Kind: tui.EventStatsUpdate, Stats: metrics})
 					}
+					localConfig, configErr := a.configManager.Load()
+					if configErr != nil {
+						return configErr
+					}
 					if agentLoopController != nil && !agentLoopController.ToolsAllowed(sessionState.SessionID, firstNonEmpty(stringMapValue(event.Data, "run_id"), request.RunID)) {
 						emit(tui.Event{Kind: tui.EventErrorNote, Text: "用户已暂停或停止当前执行，已拒绝新的本地命令。"})
 						if err := submitClientCallFailure(runCtx, callbackProvider, localConfig, event.Data, "用户已暂停或停止当前执行"); err != nil {
@@ -577,6 +577,10 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 						emit(tui.Event{Kind: tui.EventStatsUpdate, Stats: metrics})
 					}
 					toolName := nestedStringValue(event.Data, "function", "name")
+					localConfig, configErr := a.configManager.Load()
+					if configErr != nil {
+						return configErr
+					}
 					if agentLoopController != nil && !agentLoopController.ToolsAllowed(sessionState.SessionID, firstNonEmpty(stringMapValue(event.Data, "run_id"), request.RunID)) {
 						emit(tui.Event{Kind: tui.EventErrorNote, Text: "用户已暂停或停止当前执行，已拒绝新的本地工具。"})
 						if err := submitClientCallFailure(runCtx, callbackProvider, localConfig, event.Data, "用户已暂停或停止当前执行"); err != nil {
@@ -590,10 +594,6 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 							return err
 						}
 						continue
-					}
-					localConfig, configErr := a.configManager.Load()
-					if configErr != nil {
-						return configErr
 					}
 					localConfig = applyEffectiveSandboxEscapePolicy(localConfig, sessionState.SandboxEscapePolicyOverride, "")
 					localConfig = applyEffectiveSkillReviewForPayload(localConfig, sessionState.ContextDir, sessionState, event.Data)

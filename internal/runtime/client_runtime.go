@@ -1210,6 +1210,9 @@ func (r *ClientRuntime) executeCommandWithSandboxRetry(
 				} else if stdoutStr, ok := result["stdout"].(string); ok && isSandboxRuntimeError(fmt.Errorf("%s", stdoutStr)) {
 					sandboxFailed = true
 				}
+				if !sandboxFailed && payload.Mode == "shell" && intValue(result["exit_code"], 0) == shellCommandNotFoundExitCode {
+					sandboxFailed = true
+				}
 			}
 		}
 		if sandboxFailed {

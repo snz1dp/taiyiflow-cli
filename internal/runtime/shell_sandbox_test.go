@@ -299,6 +299,68 @@ func TestShellExecWithSandboxBlocksSensitivePath(t *testing.T) {
 	t.Logf("stdout: %s (sshPath: %s)", stdout, sshPath)
 }
 
+// TestShellExecSandboxFallsBackWhenHomeToolUnreachable 验证沙盒拒绝读取家目录导致
+// shell 模式 command not found（退出码 127）时，auto 模式回退裸跑，enforce 模式仍失败。
+func TestShellExecSandboxFallsBackWhenHomeToolUnreachable(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("sandbox-exec test only runs on macOS")
+	}
+	if _, err := execLookPath("sandbox-exec"); err != nil {
+		t.Skip("sandbox-exec not available")
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil || homeDir == "" {
+		t.Skip("home dir unavailable")
+	}
+	toolDir, err := os.MkdirTemp(homeDir, ".taiyi-sandbox-fake-tool-")
+	if err != nil {
+		t.Skipf("cannot create tool dir in home: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(toolDir) }()
+	toolName := "taiyi-fake-home-tool"
+	if err := os.WriteFile(filepath.Join(toolDir, toolName), []byte("#!/bin/sh\necho home-tool-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// PATH 只包含家目录下的工具目录和系统 sh，保证工具能否被找到只取决于沙盒策略。
+	t.Setenv("PATH", toolDir+":/usr/bin:/bin")
+	t.Setenv(internalconfig.RootDirEnvName(), t.TempDir())
+	workDir := t.TempDir()
+	runtimeClient := NewClientRuntime(strings.NewReader("\n"), io.Discard, io.Discard)
+	runtimeClient.SetStreamEventLogsEnabled(false)
+
+	cases := []struct {
+		name    string
+		mode    string
+		command string
+		wantOK  bool
+	}{
+		{"auto falls back for home tool", internalconfig.ShellSandboxModeAuto, toolName, true},
+		{"enforce keeps failing for home tool", internalconfig.ShellSandboxModeEnforce, toolName, false},
+		{"auto still fails for missing command", internalconfig.ShellSandboxModeAuto, "taiyi-definitely-missing-tool", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := internalconfig.Config{Workdir: workDir, ApprovalMode: "auto", ShellSandboxMode: tc.mode}
+			result, err := runtimeClient.shellExec(context.Background(), cfg, map[string]any{"raw_command": tc.command})
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("expected fallback to succeed, got error: %v", err)
+				}
+				if stdout := stringValue(result["stdout"]); !strings.Contains(stdout, "home-tool-ok") {
+					t.Fatalf("expected fallback output, got: %s", stdout)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected command to fail, got result: %v", result)
+			}
+			if !strings.Contains(err.Error(), "not found") {
+				t.Fatalf("expected command not found error, got: %v", err)
+			}
+		})
+	}
+}
+
 // TestShellSandboxModeNormalization verifies config normalization.
 func TestShellSandboxModeNormalization(t *testing.T) {
 	tests := []struct {
