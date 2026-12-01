@@ -49,8 +49,10 @@ TAIYIFLOW_COMPUTER_LIVE_BROWSER ?= chrome
 
 RELEASE_CROSS_PLATFORMS ?= linux/amd64 linux/arm64 windows/amd64 windows/386 windows/arm64
 RELEASE_DARWIN_PLATFORMS ?= darwin/amd64 darwin/arm64
+# Linux-only 发布平台集：供 release-linux 使用，可在任意 Linux 构建机上执行
+RELEASE_LINUX_PLATFORMS ?= linux/amd64 linux/arm64
 
-.PHONY: help build build-all build-release build-release-cross build-release-386 build-release-386-local build-release-386-musl build-release-386-musl-local build-release-darwin-native verify-computer-live-darwin release browser-extension-dist browser-extension-dist-docker test clean check-go check-npm check-docker check-browser-extension-dist
+.PHONY: help build build-all build-release build-release-cross build-release-386 build-release-386-local build-release-386-musl build-release-386-musl-local build-release-darwin-native verify-computer-live-darwin release release-linux browser-extension-dist browser-extension-dist-docker test clean check-go check-npm check-docker check-browser-extension-dist
 
 help:
 	@printf '%s\n' \
@@ -63,6 +65,7 @@ help:
 	  'make build-release-darwin-native Build darwin release binaries on the current macOS host with CGO enabled' \
 	  'make verify-computer-live-darwin Run macOS live pointer verification against a visible Chromium window' \
 	  'make release               Build browser extension in container, then linux/windows cross binaries in container and darwin native binaries on the host' \
+	  'make release-linux         Build browser extension and linux-only cross binaries in container (no macOS host required)' \
 	  'make browser-extension-dist Refresh browser extension dist only' \
 	  'make browser-extension-dist-docker Refresh browser extension dist via Docker/Podman' \
 	  'make test                  Run all Go tests' \
@@ -180,6 +183,16 @@ release: check-docker browser-extension-dist-docker
 		$(GO_IMAGE) \
 		bash -lc 'export PATH="$(CONTAINER_GO_BIN_DIR):$$PATH"; cd $(DOCKER_WORKDIR) && touch -d "@$$(date +%s)" Makefile && make build-release-cross'
 	@$(MAKE) build-release-darwin-native
+
+# 只构建 Linux 平台发布产物（默认 linux/amd64 + linux/arm64），
+# 容器内交叉编译，不产出 darwin/windows，可在任意 Linux 构建机上执行。
+release-linux: check-docker browser-extension-dist-docker
+	@$(DOCKER_CMD) run --rm -v "$(ROOT_DIR):$(DOCKER_WORKDIR)" \
+		-e CGO_ENABLED=$(CGO_ENABLED) \
+		-e BUILD_COMMIT="$(BUILD_COMMIT)" \
+		-e BUILD_DATE="$(BUILD_DATE)" \
+		$(GO_IMAGE) \
+		bash -lc 'export PATH="$(CONTAINER_GO_BIN_DIR):$$PATH"; cd $(DOCKER_WORKDIR) && touch -d "@$$(date +%s)" Makefile && make build-release-cross RELEASE_CROSS_PLATFORMS="$(RELEASE_LINUX_PLATFORMS)"'
 
 test: check-go
 	@"$(GO)" test ./...
