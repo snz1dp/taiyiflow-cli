@@ -288,3 +288,51 @@ func TestLateToolResultRejectedRequiresHTTPError(t *testing.T) {
 		t.Fatal("400 + tool_call_paused 应识别为丢弃信号")
 	}
 }
+
+// TestPermanentCallbackRejectionExcludesLicenseRestriction 验证授权类 403
+// 不被误判为永久拒绝：授权恢复后回调补报仍可能成功，必须走退避重试。
+func TestPermanentCallbackRejectionExcludesLicenseRestriction(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "授权到期 403 不是永久拒绝",
+			err:  &provider.HTTPError{StatusCode: 403, Body: `{"detail":"产品服务授权已到期，请联系厂商购买授权"}`},
+			want: false,
+		},
+		{
+			name: "终端数超限 403 不是永久拒绝",
+			err:  &provider.HTTPError{StatusCode: 403, Body: `{"detail":"平台在线终端数已达授权上限（6），当前在线 6 个连接"}`},
+			want: false,
+		},
+		{
+			name: "普通 403 仍是永久拒绝",
+			err:  &provider.HTTPError{StatusCode: 403, Body: `{"detail":"forbidden"}`},
+			want: true,
+		},
+		{
+			name: "404 仍是永久拒绝",
+			err:  &provider.HTTPError{StatusCode: 404, Body: `{"detail":"not found"}`},
+			want: true,
+		},
+		{
+			name: "tool_call_paused 交给迟到丢弃分支",
+			err:  &provider.HTTPError{StatusCode: 400, Body: "tool_call_paused"},
+			want: false,
+		},
+		{
+			name: "非 HTTP 错误不判永久",
+			err:  fmt.Errorf("connection refused"),
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsPermanentCallbackRejection(tc.err); got != tc.want {
+				t.Fatalf("IsPermanentCallbackRejection(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}

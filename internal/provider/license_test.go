@@ -58,6 +58,16 @@ func TestIsLicenseRestrictionErrorMatchesHTTP403Detail(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "unicode 转义 detail 含原生反斜杠（Windows 路径）仍识别",
+			err:  &HTTPError{Prefix: "请求失败", StatusCode: 403, Body: `{"detail":"\u4ea7\u54c1\u670d\u52a1\u6388\u6743\u5df2\u5230\u671f\uff0c\u8bf7\u8054\u7cfb\u5382\u5546\u8d2d\u4e70\u6388\u6743","path":"C:\Users\test"}`},
+			want: true,
+		},
+		{
+			name: "非法转义序列不影响其余序列解码",
+			err:  &HTTPError{Prefix: "请求失败", StatusCode: 403, Body: `{"detail":"\uZZZZ\u4ea7\u54c1\u670d\u52a1\u6388\u6743\u5df2\u5230\u671f\uff0c\u8bf7\u8054\u7cfb\u5382\u5546\u8d2d\u4e70\u6388\u6743"}`},
+			want: true,
+		},
+		{
 			name: "nil 错误",
 			err:  nil,
 			want: false,

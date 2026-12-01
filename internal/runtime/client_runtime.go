@@ -1194,28 +1194,21 @@ func (r *ClientRuntime) executeCommandWithSandboxRetry(
 	sb := payload.Sandbox
 	if sb != nil && sb.Mode == internalconfig.ShellSandboxModeAuto {
 		sandboxFailed := false
+		fallbackReason := ""
 		if startErr != nil && isSandboxRuntimeError(startErr) {
 			sandboxFailed = true
+			fallbackReason = "sandbox_start_error"
 		}
-		if waitErr != nil {
-			if isSandboxRuntimeError(waitErr) {
-				sandboxFailed = true
-			} else if result != nil {
-				// 分别检查 stderr 和 stdout，避免短路遮蔽。
-				// runSingleCommand 构建错误消息时优先取 stderr，
-				// 如果 stderr 非空但不含沙盒关键词，会遮蔽
-				// 可能出现在 stdout 或原始 waitErr 中的沙盒错误。
-				if stderrStr, ok := result["stderr"].(string); ok && isSandboxRuntimeError(fmt.Errorf("%s", stderrStr)) {
-					sandboxFailed = true
-				} else if stdoutStr, ok := result["stdout"].(string); ok && isSandboxRuntimeError(fmt.Errorf("%s", stdoutStr)) {
-					sandboxFailed = true
-				}
-				if !sandboxFailed && payload.Mode == "shell" && intValue(result["exit_code"], 0) == shellCommandNotFoundExitCode {
-					sandboxFailed = true
-				}
-			}
+		if !sandboxFailed && waitErr != nil && result != nil {
+			sandboxFailed, fallbackReason = shouldFallbackSandbox(payload, result, waitErr)
 		}
 		if sandboxFailed {
+			// 记录降级审计：裸跑重试绕过了 OS 级沙盒，必须可追溯。
+			_ = appendAuditLog(config, "run_command_sandbox_fallback", map[string]any{
+				"command": commandPreview(arguments),
+				"cwd":     payload.WorkingDirectory,
+				"reason":  fallbackReason,
+			})
 			// Retry without sandbox: build a raw command (no sandbox wrapping).
 			rawPayload := payload
 			rawPayload.Sandbox = nil

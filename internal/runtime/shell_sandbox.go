@@ -97,11 +97,70 @@ func resolveShellSandbox(config internalconfig.Config, workDir string) *shellSan
 	}
 }
 
-// shellCommandNotFoundExitCode 是 sh 在 PATH 中找不到命令时的退出码。
+// shellCommandNotFoundExitCode 是 POSIX sh 在 PATH 中找不到命令时的退出码
+// （Windows cmd /C 语义不同，当前 Windows auto 模式在构造期即降级裸跑，不依赖此判定）。
 // 沙盒拒绝读取家目录，安装在 ~/.nvm、~/.pyenv 等目录下的工具链在沙盒内会表现为
-// command not found，与真实拼写错误无法区分；auto 模式下统一回退裸跑一次，
-// 由裸跑结果给出真实结论。
+// command not found；auto 模式下经 shouldFallbackSandbox 收窄判定后回退裸跑一次。
 const shellCommandNotFoundExitCode = 127
+
+// shouldFallbackSandbox 判定 auto 模式下一次已完成的沙盒执行是否应降级裸跑重试，
+// 返回是否回退与触发原因（用于审计）。前台 shellExec 与后台任务 waitTask 共用，
+// 保证两条路径回退语义一致。
+//
+// 判定规则（fail-closed 优先）：
+//  1. 沙盒机制自身故障（sandbox_apply/bwrap 等机制关键词）时回退：此时沙盒
+//     根本没建立，输出中的拒绝字样（如 sandbox_apply: Operation not permitted）
+//     属于机制故障信息而非策略拒绝。
+//  2. 无机制故障但输出中出现沙盒拒绝证据（如 Seatbelt 的 operation not permitted）
+//     时一律不回退：沙盒正常工作并拦截了访问，裸跑重试会构成逃逸通道
+//     （例如 `cat ~/.zshrc; missing-tool` 借退出码 127 整体裸跑读出敏感文件）。
+//  3. shell 模式退出码 127 且 stderr 呈 command not found 形态时回退，
+//     覆盖家目录工具链在沙盒内不可达的场景；真实拼写错误由裸跑结果给出真实结论。
+func shouldFallbackSandbox(payload commandArguments, result map[string]any, waitErr error) (bool, string) {
+	stderrStr, _ := result["stderr"].(string)
+	stdoutStr, _ := result["stdout"].(string)
+	if (waitErr != nil && isSandboxMechanismError(waitErr)) ||
+		isSandboxMechanismError(fmt.Errorf("%s", stderrStr)) ||
+		isSandboxMechanismError(fmt.Errorf("%s", stdoutStr)) {
+		return true, "sandbox_runtime_error"
+	}
+	if containsSandboxDenialEvidence(stderrStr) || containsSandboxDenialEvidence(stdoutStr) {
+		return false, ""
+	}
+	if payload.Mode == "shell" && intValue(result["exit_code"], 0) == shellCommandNotFoundExitCode &&
+		looksLikeCommandNotFound(stderrStr) {
+		return true, "command_not_found"
+	}
+	return false, ""
+}
+
+// containsSandboxDenialEvidence 判断输出是否包含沙盒主动拒绝访问的证据。
+// 命中说明沙盒机制正常工作，auto 模式不得以裸跑绕过拒绝。
+func containsSandboxDenialEvidence(output string) bool {
+	return strings.Contains(strings.ToLower(output), "operation not permitted")
+}
+
+// isSandboxMechanismError 判断错误消息是否指向沙盒机制自身故障
+// （profile 应用失败、命名空间创建失败等），区别于沙盒对命令内操作的拒绝。
+func isSandboxMechanismError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sandbox_apply") ||
+		strings.Contains(msg, "sandbox-exec") ||
+		strings.Contains(msg, "bwrap") ||
+		strings.Contains(msg, "bubblewrap") ||
+		strings.Contains(msg, "failed to create namespace")
+}
+
+// looksLikeCommandNotFound 判断 stderr 是否呈 shell 找不到命令的形态。
+// 覆盖 POSIX sh（command not found / not found）与中文 locale；
+// 要求形态匹配而非仅凭退出码，避免任意脚本 `exit 127` 触发裸跑。
+func looksLikeCommandNotFound(stderr string) bool {
+	msg := strings.ToLower(stderr)
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "未找到命令")
+}
 
 // isSandboxRuntimeError checks whether an error message indicates a
 // sandbox runtime failure (e.g., sandbox-exec failed to apply the profile,

@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -69,21 +68,72 @@ func licenseDetailMatches(message string) bool {
 	if strings.TrimSpace(message) == "" {
 		return false
 	}
-	if strings.Contains(message, licenseExpiredDetailText) ||
-		strings.Contains(message, licenseNotStartedDetailText) ||
-		strings.Contains(message, licenseTerminalLimitText) ||
-		strings.Contains(message, licenseUserLimitText) {
+	if licenseTextMatches(message) {
 		return true
 	}
-	// HTTP detail 为 JSON 时中文可能被转义为 \uXXXX，解码后再匹配一次。
+	// HTTP detail 为 JSON 时中文可能被转义为 \uXXXX：逐序列解码后再匹配。
+	// 不把整个 body 包成 JSON 字符串解码——body 中的结构引号、原生反斜杠
+	// （如 Windows 路径）会导致整体 Unmarshal 失败而漏判。
 	if strings.Contains(message, `\u`) {
-		var decoded string
-		if err := json.Unmarshal([]byte(`"`+strings.ReplaceAll(message, `"`, `\"`)+`"`), &decoded); err == nil {
-			return strings.Contains(decoded, licenseExpiredDetailText) ||
-				strings.Contains(decoded, licenseNotStartedDetailText) ||
-				strings.Contains(decoded, licenseTerminalLimitText) ||
-				strings.Contains(decoded, licenseUserLimitText)
-		}
+		return licenseTextMatches(decodeUnicodeEscapes(message))
 	}
 	return false
+}
+
+func licenseTextMatches(text string) bool {
+	return strings.Contains(text, licenseExpiredDetailText) ||
+		strings.Contains(text, licenseNotStartedDetailText) ||
+		strings.Contains(text, licenseTerminalLimitText) ||
+		strings.Contains(text, licenseUserLimitText)
+}
+
+// decodeUnicodeEscapes 只解码文本中的 \uXXXX（含代理对）序列，其余内容原样保留。
+// 非法或不完整的序列按原文跳过，不影响其余序列的解码。
+func decodeUnicodeEscapes(text string) string {
+	var builder strings.Builder
+	builder.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] == '\\' && i+1 < len(text) && text[i+1] == 'u' && i+6 <= len(text) {
+			if decoded, ok := decodeHexRune(text[i+2 : i+6]); ok {
+				consumed := 6
+				// UTF-16 代理对：高代理后紧跟 \uXXXX 低代理时合成完整码点。
+				if decoded >= 0xD800 && decoded <= 0xDBFF && i+12 <= len(text) &&
+					text[i+6] == '\\' && text[i+7] == 'u' {
+					if low, ok := decodeHexRune(text[i+8 : i+12]); ok && low >= 0xDC00 && low <= 0xDFFF {
+						decoded = 0x10000 + (decoded-0xD800)<<10 + (low - 0xDC00)
+						consumed = 12
+					}
+				}
+				if decoded >= 0xD800 && decoded <= 0xDFFF {
+					// 落单代理无法构成合法码点，保留原文。
+					builder.WriteString(text[i : i+consumed])
+				} else {
+					builder.WriteRune(decoded)
+				}
+				i += consumed
+				continue
+			}
+		}
+		builder.WriteByte(text[i])
+		i++
+	}
+	return builder.String()
+}
+
+func decodeHexRune(hex string) (rune, bool) {
+	var value rune
+	for _, c := range hex {
+		value <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			value |= c - '0'
+		case c >= 'a' && c <= 'f':
+			value |= c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			value |= c - 'A' + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
 }

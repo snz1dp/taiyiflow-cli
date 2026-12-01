@@ -545,12 +545,17 @@ func IsLateToolResultRejected(err error) bool {
 
 // IsPermanentCallbackRejection 判断服务端是否权威拒绝该回调（重试不可能成功）。
 // tool_call_paused 已被 IsLateToolResultRejected 覆盖，这里排除该机器码，避免误判。
+// 平台授权硬限制（到期/未生效/终端数超限）同样返回 403，但属于暂时性容量/授权
+// 拒绝而非对回调本身的否定：授权恢复后补报仍可能成功，必须走退避重试而不是丢弃。
 func IsPermanentCallbackRejection(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *provider.HTTPError
 	if !errors.As(err, &httpErr) {
+		return false
+	}
+	if provider.IsLicenseRestrictionError(err) {
 		return false
 	}
 	if strings.Contains(strings.ToLower(err.Error()), "tool_call_paused") {

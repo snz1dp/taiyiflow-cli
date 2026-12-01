@@ -486,6 +486,146 @@ func execLookPath(name string) (string, error) {
 	return exec.LookPath(name)
 }
 
+// TestShouldFallbackSandbox 验证 auto 模式回退判定的收窄语义：
+// 沙盒拒绝证据优先（不回退）、机制故障回退、127 须呈 command not found 形态。
+func TestShouldFallbackSandbox(t *testing.T) {
+	waitErr := fmt.Errorf("exit status 127")
+	cases := []struct {
+		name       string
+		mode       string
+		stderr     string
+		stdout     string
+		exitCode   int
+		waitErr    error
+		want       bool
+		wantReason string
+	}{
+		{
+			name:     "家目录工具链 command not found 回退",
+			mode:     "shell",
+			stderr:   "sh: taiyi-fake-home-tool: command not found",
+			exitCode: 127,
+			waitErr:  waitErr,
+			want:     true, wantReason: "command_not_found",
+		},
+		{
+			name:     "中文 locale command not found 回退",
+			mode:     "shell",
+			stderr:   "sh: taiyi-fake-home-tool: 未找到命令",
+			exitCode: 127,
+			waitErr:  waitErr,
+			want:     true, wantReason: "command_not_found",
+		},
+		{
+			name:     "沙盒拒绝证据 + 127 不回退（逃逸通道封堵）",
+			mode:     "shell",
+			stderr:   "cat: /Users/x/.zshrc: Operation not permitted\nsh: missing-tool: command not found",
+			exitCode: 127,
+			waitErr:  waitErr,
+			want:     false,
+		},
+		{
+			name:     "stdout 中的拒绝证据同样阻断回退",
+			mode:     "shell",
+			stdout:   "ls: /Users/x/.ssh: Operation not permitted",
+			stderr:   "sh: missing-tool: command not found",
+			exitCode: 127,
+			waitErr:  waitErr,
+			want:     false,
+		},
+		{
+			name:     "裸 exit 127 无 not found 形态不回退",
+			mode:     "shell",
+			stderr:   "",
+			exitCode: 127,
+			waitErr:  waitErr,
+			want:     false,
+		},
+		{
+			name:     "非 shell 模式 127 不回退",
+			mode:     "command",
+			stderr:   "sh: missing: command not found",
+			exitCode: 127,
+			waitErr:  waitErr,
+			want:     false,
+		},
+		{
+			name:     "沙盒机制故障回退",
+			mode:     "shell",
+			stderr:   "sandbox-exec: sandbox_apply: Operation not permitted",
+			exitCode: 1,
+			waitErr:  fmt.Errorf("sandbox-exec: sandbox_apply failed"),
+			want:     true, wantReason: "sandbox_runtime_error",
+		},
+		{
+			name:     "bwrap 机制故障回退",
+			mode:     "shell",
+			stderr:   "bwrap: failed to create namespace",
+			exitCode: 1,
+			waitErr:  fmt.Errorf("exit status 1"),
+			want:     true, wantReason: "sandbox_runtime_error",
+		},
+		{
+			name:     "普通失败不回退",
+			mode:     "shell",
+			stderr:   "some build error",
+			exitCode: 2,
+			waitErr:  fmt.Errorf("exit status 2"),
+			want:     false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := commandArguments{Mode: tc.mode}
+			result := map[string]any{"stderr": tc.stderr, "stdout": tc.stdout, "exit_code": tc.exitCode}
+			got, reason := shouldFallbackSandbox(payload, result, tc.waitErr)
+			if got != tc.want || (tc.want && reason != tc.wantReason) {
+				t.Fatalf("shouldFallbackSandbox() = (%v, %q), want (%v, %q)", got, reason, tc.want, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestShellExecAutoNoFallbackOnSandboxDenial 端到端验证：auto 模式下命令
+// 触发沙盒拒绝（读家目录敏感文件）且整体退出码 127 时，不得裸跑重试泄露内容。
+func TestShellExecAutoNoFallbackOnSandboxDenial(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("sandbox-exec test only runs on macOS")
+	}
+	if _, err := execLookPath("sandbox-exec"); err != nil {
+		t.Skip("sandbox-exec not available")
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil || homeDir == "" {
+		t.Skip("home dir unavailable")
+	}
+	secretPath := filepath.Join(homeDir, ".taiyi-sandbox-denial-probe")
+	const secretContent = "TAIYI-DENIAL-PROBE-SECRET"
+	if err := os.WriteFile(secretPath, []byte(secretContent), 0o600); err != nil {
+		t.Skipf("cannot create probe file: %v", err)
+	}
+	defer func() { _ = os.Remove(secretPath) }()
+	t.Setenv(internalconfig.RootDirEnvName(), t.TempDir())
+	workDir := t.TempDir()
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	runtimeClient.SetStreamEventLogsEnabled(false)
+	cfg := internalconfig.Config{Workdir: workDir, ApprovalMode: "auto", ShellSandboxMode: internalconfig.ShellSandboxModeAuto}
+	result, err := runtimeClient.shellExec(context.Background(), cfg, map[string]any{
+		"raw_command": "cat " + secretPath + "; taiyi-definitely-missing-tool",
+	})
+	if err == nil {
+		t.Fatalf("expected failure, got result: %v", result)
+	}
+	if result != nil {
+		if strings.Contains(stringValue(result["stdout"]), secretContent) {
+			t.Fatal("sandbox denial must not fall back to raw execution leaking home file content")
+		}
+	}
+	if strings.Contains(err.Error(), secretContent) {
+		t.Fatal("error message must not contain leaked home file content")
+	}
+}
+
 // TestSensitivePathsSurvivesHomeDirFailure 验证家目录解析失败时系统级
 // 敏感路径仍然受保护，不整体 fail-open。
 func TestSensitivePathsSurvivesHomeDirFailure(t *testing.T) {
