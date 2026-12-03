@@ -61,9 +61,17 @@ func (a *App) runWorker(ctx context.Context, args []string) error {
 		return err
 	}
 	providerClient := buildProviderClient(config)
-	config, _, err = a.ensureProviderAuthenticated(signalCtx, providerClient, config)
-	if err != nil {
-		return err
+	if config.IsPrincipalCredential() {
+		// 协同主体以接入凭证运行：凭证已限定可用接口范围，不走用户信息探测与持久令牌续期，
+		// 避免探测被拒或续期覆盖凭证明文。
+		if a.stderr != nil {
+			fmt.Fprintf(a.stderr, "以协同主体身份运行: client_type=%s\n", config.EffectiveClientType())
+		}
+	} else {
+		config, _, err = a.ensureProviderAuthenticated(signalCtx, providerClient, config)
+		if err != nil {
+			return err
+		}
 	}
 	callbackProvider := a.providerWithCallbackAuthRefresh(providerClient, &config)
 

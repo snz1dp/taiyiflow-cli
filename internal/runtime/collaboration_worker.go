@@ -135,6 +135,7 @@ type collaborationWorker struct {
 	semaphore      chan struct{}
 	writeMu        sync.Mutex
 	activeMu       sync.Mutex
+	configMu       sync.Mutex
 	activeTask     map[string]struct{}
 	activeSchedule map[string]struct{}
 	observability  *workerObservability
@@ -325,6 +326,7 @@ func (w *collaborationWorker) handleServerEnvelope(ctx context.Context, conn net
 	switch strings.TrimSpace(envelope.Event) {
 	case collaborationEventConnectionReady:
 		startPing = true
+		w.recordPrincipalID(envelope.Payload)
 		w.startAgentLoopDiscovery(ctx)
 		if err := w.sendEnvelope(conn, collaborationEventTasksFetchRecent, map[string]any{"limit": w.options.RecentTaskLimit}); err != nil {
 			return false, err
@@ -903,7 +905,35 @@ func (w *collaborationWorker) currentConfig() internalconfig.Config {
 	if w == nil || w.config == nil {
 		return internalconfig.Default()
 	}
+	w.configMu.Lock()
+	defer w.configMu.Unlock()
 	return *w.config
+}
+
+// recordPrincipalID 从 connection.ready 负载中取出服务端解析出的协同主体 id 回填配置，
+// 后续运行请求以该主体身份执行。人工终端（无主体）不处理。
+func (w *collaborationWorker) recordPrincipalID(payload json.RawMessage) {
+	if w == nil || w.config == nil || len(payload) == 0 {
+		return
+	}
+	var ready struct {
+		PrincipalID string `json:"principal_id"`
+	}
+	if err := json.Unmarshal(payload, &ready); err != nil {
+		return
+	}
+	principalID := strings.TrimSpace(ready.PrincipalID)
+	if principalID == "" {
+		return
+	}
+	w.configMu.Lock()
+	if !w.config.IsPrincipalCredential() {
+		w.configMu.Unlock()
+		return
+	}
+	w.config.PrincipalID = principalID
+	w.configMu.Unlock()
+	w.logf("协同主体已就绪: principal_id=%s", principalID)
 }
 
 func buildCollaborationWorkerWebSocketURL(config internalconfig.Config) (string, error) {
@@ -921,15 +951,21 @@ func buildCollaborationWorkerWebSocketURL(config internalconfig.Config) (string,
 		return "", fmt.Errorf("不支持的后台服务地址协议: %s", baseURL.Scheme)
 	}
 	baseURL.Path = joinCollaborationWorkerURLPath(baseURL.Path, internalconfig.NormalizeBackendAPIPrefix(config.BackendAPIPrefix), "/agents/client/websocket")
+	clientType := config.EffectiveClientType()
+	capabilities := []string{"task.remote_task.v1", "task.dialogue_subtask.v1", collaborationCapabilityAgentLoopResume}
+	if clientType != provider.ClientTypeCLI {
+		// 协同主体以接入凭证运行：声明待办执行与通知接收能力
+		capabilities = append(capabilities, "task.todo.v1", "notification.v1")
+	}
 	queryValues := baseURL.Query()
 	queryValues.Set("client_id", strings.TrimSpace(config.ClientID))
 	queryValues.Set("device_id", strings.TrimSpace(config.DeviceID))
-	queryValues.Set("client_type", provider.ClientTypeCLI)
+	queryValues.Set("client_type", clientType)
 	queryValues.Set("device_type", goruntime.GOOS)
 	queryValues.Set("platform", goruntime.GOOS+"-"+goruntime.GOARCH)
 	queryValues.Set("client_version", buildinfo.Version)
 	queryValues.Set("connection_role", "collaboration_worker")
-	queryValues.Set("capabilities", strings.Join([]string{"task.remote_task.v1", "task.dialogue_subtask.v1", collaborationCapabilityAgentLoopResume}, ","))
+	queryValues.Set("capabilities", strings.Join(capabilities, ","))
 	queryValues.Set("session_id", fmt.Sprintf("worker-%d", time.Now().UnixNano()))
 	baseURL.RawQuery = queryValues.Encode()
 	return baseURL.String(), nil

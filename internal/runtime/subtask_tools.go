@@ -573,7 +573,7 @@ func (r *ClientRuntime) executeLocalSubtask(
 		RequestType:               request.RequestMode,
 		ReasoningEnabled:          r.subtaskReasoningEnabled,
 		CrossSessionMemoryEnabled: r.subtaskCrossSessionMemory,
-		ClientType:                provider.ClientTypeCLI,
+		ClientType:                config.EffectiveClientType(),
 		ClientID:                  config.ClientID,
 		DeviceID:                  config.DeviceID,
 		ClientContextDir:          request.WorkingDirectory,

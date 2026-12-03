@@ -26,6 +26,9 @@ const (
 	RequestTypePlan                                      = "plan"
 	RequestTypeAgent                                     = "agent"
 	ClientTypeCLI                                        = "cli"
+	// 协同主体以接入凭证运行时的客户端类型：后台数字助理 / 智能体机器人。
+	ClientTypeAssistant                                  = "assistant"
+	ClientTypeAgentBot                                   = "agentbot"
 	ImageCompressionStrategyPassthrough                  = "passthrough"
 	ImageCompressionStrategyFollowSystem                 = "follow_system"
 	FeatureInternetSearch                                = "internet_search"

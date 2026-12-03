@@ -168,6 +168,10 @@ type Config struct {
 	PersistentToken              string           `yaml:"persistent_token,omitempty"`
 	ClientID                     string           `yaml:"client_id,omitempty"`
 	DeviceID                     string           `yaml:"device_id,omitempty"`
+	// ClientType 以何种客户端类型接入：cli（默认，人工终端）或 assistant / agentbot（协同主体接入凭证）。
+	ClientType                   string           `yaml:"client_type,omitempty"`
+	// PrincipalID 协同主体 id，由 connection.ready 下发后回填，运行请求需要携带。
+	PrincipalID                  string           `yaml:"principal_id,omitempty"`
 	AuthUpdatedAt                string           `yaml:"auth_updated_at,omitempty"`
 	DefaultFlow                  string           `yaml:"default_flow,omitempty"`
 	ApprovalMode                 string           `yaml:"approval_mode"`
@@ -294,6 +298,34 @@ func Default() Config {
 			FreeTextSearchEnabled: false,
 		},
 	}
+}
+
+// PrincipalCredentialPrefix 协同主体接入凭证的明文前缀，与后端签发规则一致。
+const PrincipalCredentialPrefix = "tyac-"
+
+// EffectiveClientType 返回实际使用的客户端类型：未配置或配置 cli 时为人工终端 cli，
+// 配置为 assistant / agentbot 时表示以协同主体接入凭证运行。
+func (c Config) EffectiveClientType() string {
+	switch strings.ToLower(strings.TrimSpace(c.ClientType)) {
+	case "assistant":
+		return "assistant"
+	case "agentbot":
+		return "agentbot"
+	default:
+		return "cli"
+	}
+}
+
+// IsPrincipalCredential 判断当前是否以协同主体接入凭证运行：客户端类型为协同主体，
+// 且访问令牌是接入凭证明文（tyac- 前缀）。
+func (c Config) IsPrincipalCredential() bool {
+	return c.EffectiveClientType() != "cli" &&
+		strings.HasPrefix(strings.TrimSpace(c.AccessToken), PrincipalCredentialPrefix)
+}
+
+// IsPrincipalCredentialToken 判断令牌是否为协同主体接入凭证明文。
+func IsPrincipalCredentialToken(token string) bool {
+	return strings.HasPrefix(strings.TrimSpace(token), PrincipalCredentialPrefix)
 }
 
 func NormalizeSkillInstallScope(value string) string {
