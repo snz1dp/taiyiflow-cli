@@ -148,6 +148,109 @@ func TestAttachFallsBackToPollingAfterRepeatedFailures(t *testing.T) {
 	}
 }
 
+func TestAttachNetworkFreezeCloseKeepsObserving(t *testing.T) {
+	store := NewStore(t.TempDir())
+	first := observerEvents(
+		provider.StreamEvent{ID: "event-1", Type: provider.EventMessage, Data: map[string]any{
+			"name": "agent_loop_network_freeze_requested", "run_id": "run-1",
+			"run_status": "network_freezing", "pause_reason": "network", "requires_user_resume": false,
+		}},
+		// 冻结收口的 close 不带 run_finished：run 仍存活，观察者不得判定完成
+		provider.StreamEvent{ID: "event-2", Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1"}},
+	)
+	second := observerEvents(provider.StreamEvent{Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1", "run_finished": true}})
+	fake := &fakeProvider{execution: observerMetadata(), streams: []<-chan provider.StreamEvent{first, second}}
+	controller := NewController(fake, store)
+	controller.Sleep = func(context.Context, time.Duration) error { return nil }
+	if err := controller.Attach(context.Background(), ObserverRequest{SessionID: "session-1", ClientID: "client-1"}, ObserverHandlers{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.requests) != 2 {
+		t.Fatalf("freeze close must reconnect instead of finishing: %#v", fake.requests)
+	}
+	for _, request := range fake.requests {
+		if request.ExecutionMode != provider.ExecutionModeAttach {
+			t.Fatalf("observer must never resume the run: %#v", request)
+		}
+	}
+	state, err := store.LoadObserver("session-1")
+	if err != nil || !state.Closed || state.NetworkFreezeSeen {
+		t.Fatalf("unexpected observer state after final close: %#v, %v", state, err)
+	}
+	if len(fake.controlRequests) != 0 {
+		t.Fatal("observer must not control the primary run")
+	}
+}
+
+func TestAttachNetworkCheckpointCloseKeepsObserving(t *testing.T) {
+	store := NewStore(t.TempDir())
+	first := observerEvents(
+		provider.StreamEvent{ID: "event-1", Type: provider.EventMessage, Data: map[string]any{
+			"name": "agent_loop_checkpoint_created", "run_id": "run-1", "checkpoint_id": "checkpoint-1",
+			"pause_reason": "network", "requires_user_resume": false,
+		}},
+		provider.StreamEvent{ID: "event-2", Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1"}},
+	)
+	second := observerEvents(provider.StreamEvent{Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1", "run_finished": true}})
+	fake := &fakeProvider{execution: observerMetadata(), streams: []<-chan provider.StreamEvent{first, second}}
+	controller := NewController(fake, store)
+	controller.Sleep = func(context.Context, time.Duration) error { return nil }
+	if err := controller.Attach(context.Background(), ObserverRequest{SessionID: "session-1"}, ObserverHandlers{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.requests) != 2 {
+		t.Fatalf("network checkpoint close must reconnect instead of finishing: %#v", fake.requests)
+	}
+}
+
+func TestAttachRunFinishedCloseAfterFreezeStillCloses(t *testing.T) {
+	store := NewStore(t.TempDir())
+	stream := observerEvents(
+		provider.StreamEvent{ID: "event-1", Type: provider.EventMessage, Data: map[string]any{
+			"name": "agent_loop_network_freeze_requested", "run_id": "run-1",
+			"run_status": "network_freezing", "pause_reason": "network", "requires_user_resume": false,
+		}},
+		provider.StreamEvent{ID: "event-2", Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1", "run_finished": true}},
+	)
+	fake := &fakeProvider{execution: observerMetadata(), stream: stream}
+	controller := NewController(fake, store)
+	controller.Sleep = func(context.Context, time.Duration) error { return nil }
+	if err := controller.Attach(context.Background(), ObserverRequest{SessionID: "session-1"}, ObserverHandlers{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("run_finished close must terminate observation: %#v", fake.requests)
+	}
+	state, err := store.LoadObserver("session-1")
+	if err != nil || !state.Closed {
+		t.Fatalf("unexpected observer state: %#v, %v", state, err)
+	}
+}
+
+func TestAttachUserPauseCloseStillCloses(t *testing.T) {
+	store := NewStore(t.TempDir())
+	stream := observerEvents(
+		provider.StreamEvent{ID: "event-1", Type: provider.EventMessage, Data: map[string]any{
+			"name": "agent_loop_checkpoint_created", "run_id": "run-1", "checkpoint_id": "checkpoint-1",
+			"pause_reason": "user", "requires_user_resume": true,
+		}},
+		provider.StreamEvent{ID: "event-2", Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1"}},
+	)
+	fake := &fakeProvider{execution: observerMetadata(), stream: stream}
+	controller := NewController(fake, store)
+	controller.Sleep = func(context.Context, time.Duration) error { return nil }
+	if err := controller.Attach(context.Background(), ObserverRequest{SessionID: "session-1"}, ObserverHandlers{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("user pause close must keep terminal semantics: %#v", fake.requests)
+	}
+	state, err := store.LoadObserver("session-1")
+	if err != nil || !state.Closed || state.NetworkFreezeSeen {
+		t.Fatalf("unexpected observer state: %#v, %v", state, err)
+	}
+}
+
 func TestAttachStableConnectionResetsFailures(t *testing.T) {
 	store := NewStore(t.TempDir())
 	now := time.Date(2026, 11, 14, 9, 0, 0, 0, time.UTC)

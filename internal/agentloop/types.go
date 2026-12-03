@@ -81,21 +81,24 @@ func (s RecoveryState) ResumeRequest() (provider.StreamRequest, error) {
 }
 
 type ObserverState struct {
-	Version             int       `json:"version"`
-	FlowID              string    `json:"flow_id"`
-	SessionID           string    `json:"session_id"`
-	RunID               string    `json:"run_id,omitempty"`
-	ExecutionAttemptID  string    `json:"execution_attempt_id,omitempty"`
-	SubscriptionID      string    `json:"subscription_id,omitempty"`
-	AfterEventID        string    `json:"after_event_id,omitempty"`
-	NeedsSnapshot       bool      `json:"needs_snapshot,omitempty"`
-	Closed              bool      `json:"closed,omitempty"`
-	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
-	CleanCloses         int       `json:"clean_closes,omitempty"`
-	StableConnections   int       `json:"stable_connections,omitempty"`
-	PollingFallbacks    int       `json:"polling_fallbacks,omitempty"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	Version             int    `json:"version"`
+	FlowID              string `json:"flow_id"`
+	SessionID           string `json:"session_id"`
+	RunID               string `json:"run_id,omitempty"`
+	ExecutionAttemptID  string `json:"execution_attempt_id,omitempty"`
+	SubscriptionID      string `json:"subscription_id,omitempty"`
+	AfterEventID        string `json:"after_event_id,omitempty"`
+	NeedsSnapshot       bool   `json:"needs_snapshot,omitempty"`
+	Closed              bool   `json:"closed,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
+	CleanCloses         int    `json:"clean_closes,omitempty"`
+	StableConnections   int    `json:"stable_connections,omitempty"`
+	PollingFallbacks    int    `json:"polling_fallbacks,omitempty"`
+	// NetworkFreezeSeen 观察者自有的网络冻结标记：纯观察者没有控制者 RecoveryState，
+	// 冻结后的 close 不能依赖 TerminalIsResumableFreeze 判定，必须自行记录。
+	NetworkFreezeSeen bool      `json:"network_freeze_seen,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type PendingToolCallback struct {

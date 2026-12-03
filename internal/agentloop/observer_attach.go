@@ -61,6 +61,7 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 			state.SubscriptionID = ""
 			state.NeedsSnapshot = true
 			state.ConsecutiveFailures = 0
+			state.NetworkFreezeSeen = false
 		}
 		state.FlowID = flowID
 		state.RunID = metadata.ExecutingRunID
@@ -200,6 +201,11 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 				if info.ExecutionAttemptID != "" {
 					state.ExecutionAttemptID = info.ExecutionAttemptID
 				}
+				// 观察者自有冻结标记：主动 freeze 事件或 network 检查点均置位，
+				// 用户暂停/挂起不置位，其 close 仍是真终态。
+				if info.NetworkFreeze || (info.CheckpointCreated && info.PauseReason == "network" && !info.RequiresUserResume) {
+					state.NetworkFreezeSeen = true
+				}
 				return nil
 			})
 			if err != nil {
@@ -225,7 +231,19 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 			}
 			if info.Terminal {
 				// 冻结导致的断流不是真终态：保持观察，等待原端续跑后重连。
-				if c.TerminalIsResumableFreeze(request.SessionID, info) {
+				// 纯观察者无控制者 RecoveryState，需结合自有冻结标记判定；
+				// run_finished=true 的 close 始终是真终态。
+				observerFreeze := state.NetworkFreezeSeen && !info.RunFinished
+				if observerFreeze {
+					if _, err := c.Store.UpdateObserver(request.SessionID, func(state *ObserverState) error {
+						state.NetworkFreezeSeen = false
+						return nil
+					}); err != nil {
+						streamCancel()
+						return err
+					}
+				}
+				if observerFreeze || c.TerminalIsResumableFreeze(request.SessionID, info) {
 					break
 				}
 				closed = true
@@ -314,6 +332,7 @@ func (c *Controller) pollObserver(ctx context.Context, state ObserverState, hand
 			current.AfterEventID = ""
 			current.SubscriptionID = ""
 			current.NeedsSnapshot = true
+			current.NetworkFreezeSeen = false
 		}
 		if metadata.FlowID != "" {
 			current.FlowID = metadata.FlowID

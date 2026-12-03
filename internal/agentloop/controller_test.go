@@ -507,3 +507,17 @@ func TestFlushToolCallbacksExhaustsAfterMaxAttempts(t *testing.T) {
 		t.Fatal("放弃后应移除回调记录")
 	}
 }
+
+func TestRetryAfterFromErrorParsesServerDraining(t *testing.T) {
+	err := &provider.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: `{"error":"服务正在重启，请稍后重试","type":"server_draining","retry_after":1}`}
+	if delay := RetryAfterFromError(err); delay != time.Second {
+		t.Fatalf("server_draining 顶层 retry_after 应被解析: %v", delay)
+	}
+	nested := &provider.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: `{"detail":{"type":"server_draining","retry_after":2.5}}`}
+	if delay := RetryAfterFromError(nested); delay != 2500*time.Millisecond {
+		t.Fatalf("detail 嵌套 retry_after 应被解析: %v", delay)
+	}
+	if delay := RetryAfterFromError(&provider.HTTPError{StatusCode: http.StatusBadRequest, Body: `{"detail":"boom"}`}); delay != 0 {
+		t.Fatalf("无 retry_after 时应回落默认退避: %v", delay)
+	}
+}
