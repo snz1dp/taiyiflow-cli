@@ -232,8 +232,9 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 			if info.Terminal {
 				// 冻结导致的断流不是真终态：保持观察，等待原端续跑后重连。
 				// 纯观察者无控制者 RecoveryState，需结合自有冻结标记判定；
-				// run_finished=true 的 close 始终是真终态。
-				observerFreeze := state.NetworkFreezeSeen && !info.RunFinished
+				// attach 的 run_finished 也可能是旧订阅被替换等传输收尾信号，
+				// 已见冻结时不得优先于冻结标记直接判定完成。
+				observerFreeze := state.NetworkFreezeSeen
 				if observerFreeze {
 					if _, err := c.Store.UpdateObserver(request.SessionID, func(state *ObserverState) error {
 						state.NetworkFreezeSeen = false
