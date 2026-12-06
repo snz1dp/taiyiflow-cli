@@ -396,6 +396,55 @@ func TestToolSuspendTerminalIsForwardedAndCleaned(t *testing.T) {
 	}
 }
 
+// 后端会把 tool_call_status（工具调用记录状态）桥接到发起端流。
+// 它是只读通知：不得被识别为受理/检查点/冻结/终态，也不得改变执行与收尾。
+func TestToolCallStatusEventsAreForwardedWithoutControlEffects(t *testing.T) {
+	store := NewStore(t.TempDir())
+	statuses := []string{"waiting_result", "running", "success", "waiting", "cancelled"}
+	events := make(chan provider.StreamEvent, len(statuses)+2)
+	events <- provider.StreamEvent{Type: provider.EventMessage, Data: map[string]any{"name": "start-flow", "session_id": "session-1", "run_id": "run-1", "execution_attempt_id": "attempt-1"}}
+	for _, status := range statuses {
+		events <- provider.StreamEvent{Type: provider.EventMessage, Data: map[string]any{"name": "tool_call_status", "session_id": "session-1", "run_id": "run-1", "tool_call": map[string]any{"call_id": "call-1", "status": status}}}
+	}
+	events <- provider.StreamEvent{Type: provider.EventMessage, Data: map[string]any{"name": "close", "session_id": "session-1", "run_id": "run-1", "run_finished": true}}
+	close(events)
+	fake := &fakeProvider{stream: events}
+	controller := NewController(fake, store)
+	stream, _, err := controller.Execute(context.Background(), provider.StreamRequest{FlowID: "flow-1", SessionID: "session-1", RunID: "run-1", RequestType: provider.RequestTypeAgent, ClientID: "client-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for event := range stream {
+		if event.Type == provider.EventError {
+			t.Fatalf("tool_call_status 不得触发执行错误: %#v", event.Data)
+		}
+		info := ClassifyEvent(event)
+		if info.Name == "tool_call_status" && (info.Accepted || info.CheckpointCreated || info.NetworkFreeze || info.Terminal || info.ResyncRequired || info.RunSnapshot) {
+			t.Fatalf("tool_call_status 不得被识别为控制事件: %#v", info)
+		}
+		names = append(names, info.Name)
+	}
+	want := []string{"start-flow"}
+	for range statuses {
+		want = append(want, "tool_call_status")
+	}
+	want = append(want, "close")
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("tool_call_status 必须原样下发且不改变事件序列: %v", names)
+	}
+	if len(fake.requests) != 1 || fake.requests[0].ExecutionMode != provider.ExecutionModeStart {
+		t.Fatalf("状态事件不得触发恢复续跑或重放输入: %#v", fake.requests)
+	}
+	state, err := store.LoadRecovery("session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.RunID != "" || state.CheckpointID != "" {
+		t.Fatalf("正常结束后应清理恢复状态: %#v", state)
+	}
+}
+
 func TestNetworkFreezeTerminalKeepsResumableState(t *testing.T) {
 	store := NewStore(t.TempDir())
 	now := time.Date(2026, 11, 14, 9, 0, 0, 0, time.UTC)
