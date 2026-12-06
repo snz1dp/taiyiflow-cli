@@ -480,6 +480,7 @@ type streamRequestBody struct {
 	AfterEventID          string         `json:"after_event_id,omitempty"`
 	SubscriptionID        string         `json:"subscription_id,omitempty"`
 	Model                 string         `json:"model,omitempty"`
+	PrincipalID           string         `json:"principal_id,omitempty"`
 }
 
 type clientCallResultBody struct {
@@ -1516,6 +1517,7 @@ func buildStreamRequestBody(request provider.StreamRequest) streamRequestBody {
 		AfterEventID:              strings.TrimSpace(request.AfterEventID),
 		SubscriptionID:            strings.TrimSpace(request.SubscriptionID),
 		Model:                     strings.TrimSpace(request.Model),
+		PrincipalID:               strings.TrimSpace(request.PrincipalID),
 	}
 }
 

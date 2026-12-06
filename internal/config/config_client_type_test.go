@@ -11,7 +11,7 @@ func TestEffectiveClientType(t *testing.T) {
 		{"空值回落 cli", "", "cli"},
 		{"cli 原样", "cli", "cli"},
 		{"assistant", "assistant", "assistant"},
-		{"agentbot", "agentbot", "agentbot"},
+		{"agentbot 回落 cli", "agentbot", "cli"},
 		{"大小写与空白归一", "  Assistant ", "assistant"},
 		{"非法值回落 cli", "desktop", "cli"},
 	}
@@ -25,7 +25,7 @@ func TestEffectiveClientType(t *testing.T) {
 	}
 }
 
-// 协同主体类型 + tyac- 前缀令牌才视为接入凭证运行。
+// 仅数字助理类型 + tyac- 前缀令牌才视为接入凭证运行。
 func TestIsPrincipalCredential(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -34,7 +34,7 @@ func TestIsPrincipalCredential(t *testing.T) {
 		want       bool
 	}{
 		{"assistant + 凭证", "assistant", "tyac-0123456789abcdef", true},
-		{"agentbot + 凭证", "agentbot", "tyac-abc", true},
+		{"agentbot + 凭证不算", "agentbot", "tyac-abc", false},
 		{"cli + 凭证不算", "cli", "tyac-abc", false},
 		{"assistant + 用户令牌不算", "assistant", "eyJhbGci.xxx", false},
 		{"assistant + 空令牌不算", "assistant", "", false},

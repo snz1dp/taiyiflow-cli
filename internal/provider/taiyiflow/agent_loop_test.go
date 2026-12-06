@@ -118,10 +118,28 @@ func TestStreamRequestExecutionFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal empty execution fields: %v", err)
 	}
-	for _, field := range []string{"execution_mode", "execution_attempt_id", "checkpoint_id", "checkpoint_version", "after_event_id", "subscription_id", "model"} {
+	for _, field := range []string{"execution_mode", "execution_attempt_id", "checkpoint_id", "checkpoint_version", "after_event_id", "subscription_id", "model", "principal_id"} {
 		if strings.Contains(string(content), `"`+field+`"`) {
 			t.Fatalf("expected empty %s to be omitted: %s", field, content)
 		}
+	}
+}
+
+// 运行请求的协同主体身份由 principal_id 表达；client_type 空值回落后台合法的终端值。
+func TestStreamRequestPrincipalIDAndClientType(t *testing.T) {
+	body := buildStreamRequestBody(provider.StreamRequest{PrincipalID: "  principal-1 ", ClientType: "assistant"})
+	if body.PrincipalID != "principal-1" || body.ClientType != "assistant" {
+		t.Fatalf("unexpected principal/client_type body: %#v", body)
+	}
+	content, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal principal body: %v", err)
+	}
+	if !strings.Contains(string(content), `"principal_id":"principal-1"`) {
+		t.Fatalf("expected principal_id in body: %s", content)
+	}
+	if got := buildStreamRequestBody(provider.StreamRequest{}).ClientType; got != provider.ClientTypeCLI {
+		t.Fatalf("empty ClientType = %q, want %q", got, provider.ClientTypeCLI)
 	}
 }
 

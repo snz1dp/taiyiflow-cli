@@ -20,18 +20,16 @@ func headlessConfig(clientType, token string) internalconfig.Config {
 	return config
 }
 
-// 协同主体以接入凭证运行：连接串携带协同主体类型与待办/通知能力，人工终端不带。
+// 连接串 client_type 跟随客户端类型；任何类型都不声明待办与通知能力（后台按声明派发，CLI 未实现）。
 func TestBuildCollaborationWorkerWebSocketURLClientTypeAndCapabilities(t *testing.T) {
 	cases := []struct {
-		name        string
-		clientType  string
-		wantType    string
-		wantTodoCap bool
+		name       string
+		clientType string
+		wantType   string
 	}{
-		{name: "人工终端默认 cli", clientType: "", wantType: provider.ClientTypeCLI, wantTodoCap: false},
-		{name: "数字助理", clientType: provider.ClientTypeAssistant, wantType: provider.ClientTypeAssistant, wantTodoCap: true},
-		{name: "智能体机器人", clientType: provider.ClientTypeAgentBot, wantType: provider.ClientTypeAgentBot, wantTodoCap: true},
-		{name: "非法值回落 cli", clientType: "desktop", wantType: provider.ClientTypeCLI, wantTodoCap: false},
+		{name: "人工终端默认 cli", clientType: "", wantType: provider.ClientTypeCLI},
+		{name: "数字助理", clientType: provider.ClientTypeAssistant, wantType: provider.ClientTypeAssistant},
+		{name: "非法值回落 cli", clientType: "desktop", wantType: provider.ClientTypeCLI},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,11 +46,12 @@ func TestBuildCollaborationWorkerWebSocketURLClientTypeAndCapabilities(t *testin
 				t.Fatalf("client_type = %q, want %q", got, tc.wantType)
 			}
 			capabilities := query.Get("capabilities")
-			hasTodo := strings.Contains(capabilities, "task.todo.v1") && strings.Contains(capabilities, "notification.v1")
-			if hasTodo != tc.wantTodoCap {
-				t.Fatalf("capabilities = %q, want todo cap %v", capabilities, tc.wantTodoCap)
+			for _, undeclared := range []string{"task.todo.v1", "notification.v1"} {
+				if strings.Contains(capabilities, undeclared) {
+					t.Fatalf("capabilities = %q, must not declare %s", capabilities, undeclared)
+				}
 			}
-			if !strings.Contains(capabilities, "task.remote_task.v1") {
+			if !strings.Contains(capabilities, "task.remote_task.v1") || !strings.Contains(capabilities, "task.dialogue_subtask.v1") {
 				t.Fatalf("基础能力丢失: %q", capabilities)
 			}
 		})
@@ -92,7 +91,7 @@ func TestRecordPrincipalIDIgnoresNonCredential(t *testing.T) {
 
 // 负载缺 principal_id 或解析失败时静默忽略。
 func TestRecordPrincipalIDInvalidPayload(t *testing.T) {
-	config := headlessConfig(provider.ClientTypeAgentBot, "tyac-abc")
+	config := headlessConfig(provider.ClientTypeAssistant, "tyac-abc")
 	worker := newCollaborationWorker(nil, nil, &config, CollaborationWorkerOptions{Logf: func(string, ...any) {}})
 	worker.recordPrincipalID(json.RawMessage(`{"foo": "bar"}`))
 	worker.recordPrincipalID(json.RawMessage(`not-json`))

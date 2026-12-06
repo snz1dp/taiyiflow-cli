@@ -197,3 +197,34 @@ func TestUnsupportedStateVersionFailsClosed(t *testing.T) {
 		t.Fatalf("expected version error, got %v", err)
 	}
 }
+
+// 恢复请求取自发起快照：协同主体身份须跨进程重启保留；修复前的旧快照无 principal_id 时照常还原。
+func TestResumeRequestKeepsPrincipalIDFromStartSnapshot(t *testing.T) {
+	store := NewStore(t.TempDir())
+	if _, err := store.RecordPendingStartRequest(provider.StreamRequest{
+		FlowID: "flow-1", SessionID: "session-1", RunID: "run-1",
+		ClientID: "client-1", DeviceID: "device-1", ClientType: provider.ClientTypeCLI, PrincipalID: "principal-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := NewStore(store.root).LoadRecovery("session-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := state.ResumeRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.PrincipalID != "principal-1" || request.ClientType != provider.ClientTypeCLI {
+		t.Fatalf("unexpected resume request: %#v", request)
+	}
+	if request.ExecutionMode != provider.ExecutionModeResume || request.RunID != "run-1" {
+		t.Fatalf("unexpected resume execution fields: %#v", request)
+	}
+
+	state.RequestSnapshot = []byte(`{"FlowID":"flow-1","SessionID":"session-1","RunID":"run-1"}`)
+	legacy, err := state.ResumeRequest()
+	if err != nil || legacy.PrincipalID != "" || legacy.ClientType != "" {
+		t.Fatalf("unexpected legacy resume request: %#v, %v", legacy, err)
+	}
+}

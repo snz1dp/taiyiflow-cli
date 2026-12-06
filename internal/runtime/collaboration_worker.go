@@ -952,11 +952,9 @@ func buildCollaborationWorkerWebSocketURL(config internalconfig.Config) (string,
 	}
 	baseURL.Path = joinCollaborationWorkerURLPath(baseURL.Path, internalconfig.NormalizeBackendAPIPrefix(config.BackendAPIPrefix), "/agents/client/websocket")
 	clientType := config.EffectiveClientType()
+	// 后台按能力声明派发：待办须按简单工具调用执行、通知须回执，CLI 未实现前不得声明，
+	// 否则接下的待办按对话解析必然失败，通知被静默丢弃。
 	capabilities := []string{"task.remote_task.v1", "task.dialogue_subtask.v1", collaborationCapabilityAgentLoopResume}
-	if clientType != provider.ClientTypeCLI {
-		// 协同主体以接入凭证运行：声明待办执行与通知接收能力
-		capabilities = append(capabilities, "task.todo.v1", "notification.v1")
-	}
 	queryValues := baseURL.Query()
 	queryValues.Set("client_id", strings.TrimSpace(config.ClientID))
 	queryValues.Set("device_id", strings.TrimSpace(config.DeviceID))

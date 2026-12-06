@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -578,6 +579,73 @@ func TestExecuteLocalSubtaskStreamRequestExcludesRunSubtask(t *testing.T) {
 			t.Fatalf("subtask stream request should not include run_subtask tool, but found it in %#v", localDefs)
 		}
 	}
+}
+
+// 协同任务运行请求：client_type 恒为后台合法的终端值，协同主体身份只由 principal_id 表达。
+func TestExecuteClientCollaborationTaskStreamRequestCarriesPrincipalID(t *testing.T) {
+	tempDir := t.TempDir()
+	task := func() *provider.ClientCollaborationTask {
+		return &provider.ClientCollaborationTask{
+			ID:              "collab-principal-test",
+			TargetClientID:  "cli-123",
+			TargetDeviceID:  "device-456",
+			SourceSessionID: "parent-session-3",
+			SourceRunID:     "parent-run-3",
+			ChildSessionID:  "child-session-3",
+			ChildRunID:      "child-run-3",
+			TaskKind:        "dialogue_subtask",
+			CommandPayload: map[string]any{
+				"prompt":            "请检查当前变更",
+				"flow_id":           "flow-child",
+				"request_mode":      "agent",
+				"working_directory": tempDir,
+			},
+		}
+	}
+	newStub := func() *subtaskProviderStub {
+		return &subtaskProviderStub{
+			stream: streamWithEvents(
+				provider.StreamEvent{Type: provider.EventMessage, Data: map[string]any{"chunk": "done", "message_id": "msg-1"}},
+				provider.StreamEvent{Type: provider.EventClose, Data: map[string]any{}},
+			),
+			streamSession: &provider.StreamSession{SessionID: "child-session-3"},
+		}
+	}
+
+	t.Run("人工终端不带 principal_id", func(t *testing.T) {
+		providerStub := newStub()
+		runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+		config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto", ClientID: "cli-123", DeviceID: "device-456"}
+
+		if _, err := runtimeClient.ExecuteClientCollaborationTask(context.Background(), providerStub, config, task()); err != nil {
+			t.Fatalf("expected task to succeed, got %v", err)
+		}
+		if got := providerStub.lastStream.ClientType; got != provider.ClientTypeCLI {
+			t.Fatalf("ClientType = %q, want %q", got, provider.ClientTypeCLI)
+		}
+		if got := providerStub.lastStream.PrincipalID; got != "" {
+			t.Fatalf("PrincipalID = %q, want empty", got)
+		}
+	})
+
+	t.Run("协同主体经 connection.ready 回填后携带 principal_id", func(t *testing.T) {
+		providerStub := newStub()
+		runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+		headless := headlessConfig(provider.ClientTypeAssistant, "tyac-abc")
+		worker := newCollaborationWorker(nil, nil, &headless, CollaborationWorkerOptions{Logf: func(string, ...any) {}})
+		worker.recordPrincipalID(json.RawMessage(`{"principal_id": "principal-42"}`))
+		config := worker.currentConfig()
+
+		if _, err := runtimeClient.ExecuteClientCollaborationTask(context.Background(), providerStub, config, task()); err != nil {
+			t.Fatalf("expected task to succeed, got %v", err)
+		}
+		if got := providerStub.lastStream.ClientType; got != provider.ClientTypeCLI {
+			t.Fatalf("ClientType = %q, want %q", got, provider.ClientTypeCLI)
+		}
+		if got := providerStub.lastStream.PrincipalID; got != "principal-42" {
+			t.Fatalf("PrincipalID = %q, want principal-42", got)
+		}
+	})
 }
 
 func TestExecuteClientToolPayloadRunSubtaskParallelAggregatesFailuresWithoutError(t *testing.T) {

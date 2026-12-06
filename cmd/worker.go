@@ -11,8 +11,18 @@ import (
 	"syscall"
 	"time"
 
+	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
 	clientruntime "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/runtime"
 )
+
+// rejectUnsupportedWorkerClientType 拦下智能体机器人的接入凭证：它的账号是服务账号，经网关的鉴权通道未打通，
+// 回落成人工终端只会在后续鉴权处报出难以理解的信息。
+func rejectUnsupportedWorkerClientType(config internalconfig.Config) error {
+	if strings.EqualFold(strings.TrimSpace(config.ClientType), "agentbot") {
+		return fmt.Errorf("CLI 不支持以智能体机器人（agentbot）身份运行，client_type 仅支持 cli 与 assistant")
+	}
+	return nil
+}
 
 func (a *App) runWorker(ctx context.Context, args []string) error {
 	flagSet := flag.NewFlagSet("worker", flag.ContinueOnError)
@@ -54,6 +64,9 @@ func (a *App) runWorker(ctx context.Context, args []string) error {
 
 	config, err := a.configManager.Load()
 	if err != nil {
+		return err
+	}
+	if err := rejectUnsupportedWorkerClientType(config); err != nil {
 		return err
 	}
 	config, _, err = a.ensureClientIdentity(config)

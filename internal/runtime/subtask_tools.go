@@ -558,6 +558,7 @@ func (r *ClientRuntime) executeLocalSubtask(
 	// Subtasks receive their instructions from the parent task's prompt.
 	// Passing ClientInstructions here would cause double-injection of
 	// project-level instruction files (CLAUDE.md, AGENT.md, etc.).
+	// 后台运行请求的 client_type 只接受终端值；协同主体身份由 principal_id 表达。
 	streamRequest := provider.StreamRequest{
 		FlowID:                    request.FlowID,
 		Input:                     request.Prompt,
@@ -573,7 +574,8 @@ func (r *ClientRuntime) executeLocalSubtask(
 		RequestType:               request.RequestMode,
 		ReasoningEnabled:          r.subtaskReasoningEnabled,
 		CrossSessionMemoryEnabled: r.subtaskCrossSessionMemory,
-		ClientType:                config.EffectiveClientType(),
+		ClientType:                provider.ClientTypeCLI,
+		PrincipalID:               strings.TrimSpace(config.PrincipalID),
 		ClientID:                  config.ClientID,
 		DeviceID:                  config.DeviceID,
 		ClientContextDir:          request.WorkingDirectory,
