@@ -160,6 +160,53 @@ func TestGuardDangerousCommandAllowRuleDoesNotBypassGuards(t *testing.T) {
 	}
 }
 
+// TestGuardDangerousCommandNamesOnlyMatchCommandPosition verifies that command
+// name keywords (shutdown/reboot/killall/mkfs/halt/poweroff) only match a word
+// in command position, so branch names, paths and arguments carrying the same
+// substring are not blocked in auto approval mode.
+func TestGuardDangerousCommandNamesOnlyMatchCommandPosition(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	commands := []string{
+		"git push origin feature/agent-loop-graceful-shutdown",
+		"git push origin feature/halt-handling && git push origin v2.1.0",
+		`git commit -m "fix reboot and mkfs handling"`,
+		"cat docs/shutdown.md",
+		"echo shutdown",
+		"grep -rn reboot src/",
+	}
+	for _, raw := range commands {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: raw}, cfg); err != nil {
+			t.Fatalf("expected %q to pass, got: %v", raw, err)
+		}
+	}
+}
+
+// TestGuardDangerousCommandNamesBlocked verifies that the real shutdown/reboot
+// commands stay blocked in auto approval mode, including wrapped variants.
+func TestGuardDangerousCommandNamesBlocked(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	commands := []string{
+		"shutdown -h now",
+		"sudo shutdown now",
+		"/sbin/reboot",
+		"nohup shutdown now",
+		"env FOO=bar shutdown now",
+		"sh -c 'shutdown now'",
+		"echo ok && reboot",
+		"if true; then shutdown; fi",
+		"$(shutdown)",
+		"halt",
+		"poweroff",
+		"killall -9 chrome",
+		"mkfs.ext4 /dev/sda",
+	}
+	for _, raw := range commands {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: raw}, cfg); err == nil {
+			t.Fatalf("expected %q to be blocked, but got nil error", raw)
+		}
+	}
+}
+
 // TestGuardSensitiveFileAccessShellConfig verifies that reading shell config
 // files (which may embed API keys and tokens) is blocked in auto approval mode.
 func TestGuardSensitiveFileAccessShellConfig(t *testing.T) {

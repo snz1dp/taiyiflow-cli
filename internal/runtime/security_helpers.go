@@ -570,6 +570,98 @@ func isSensitiveEnvKey(key string) bool {
 	return false
 }
 
+// 包装命令与 shell 关键字之后还会出现真正的命令；解释器带 -c 时其后的字符串也是命令。
+// 这些段内的每个词都按命令位置检查，避免经包装绕过。
+var commandWrapperNames = map[string]bool{
+	"sudo": true, "doas": true, "nohup": true, "nice": true, "time": true, "env": true,
+	"exec": true, "command": true, "builtin": true, "xargs": true, "watch": true,
+	"strace": true, "timeout": true, "eval": true,
+	"then": true, "else": true, "elif": true, "if": true, "while": true, "until": true, "do": true,
+}
+
+var commandInterpreterNames = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true,
+	"python": true, "python3": true, "perl": true, "ruby": true, "node": true, "php": true,
+}
+
+// commandNameTokens 返回 preview（已转小写）中处于命令位置的词：每个命令段的首个词，
+// 跳过 VAR=value 前缀；包装命令、shell 关键字或带 -c 的解释器所在的段，其后的词也算命令位置。
+func commandNameTokens(preview string) []string {
+	var tokens []string
+	for _, segment := range strings.FieldsFunc(preview, func(r rune) bool {
+		switch r {
+		case ';', '&', '|', '\n', '\r', '(', ')', '`', '{', '}':
+			return true
+		}
+		return false
+	}) {
+		words := strings.Fields(segment)
+		index := 0
+		for index < len(words) && isEnvAssignmentWord(words[index]) {
+			index++
+		}
+		if index >= len(words) {
+			continue
+		}
+		head := normalizeCommandWord(words[index])
+		if commandWrapperNames[head] || (commandInterpreterNames[head] && hasCommandFlag(words[index+1:], 'c')) {
+			words = words[index:]
+		} else {
+			words = words[index : index+1]
+		}
+		for _, word := range words {
+			if token := normalizeCommandWord(word); token != "" {
+				tokens = append(tokens, token)
+			}
+		}
+	}
+	return tokens
+}
+
+func isEnvAssignmentWord(word string) bool {
+	equal := strings.IndexByte(word, '=')
+	if equal <= 0 || strings.ContainsAny(word[:equal], "/\"'") {
+		return false
+	}
+	for _, r := range word[:equal] {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasCommandFlag(words []string, flag byte) bool {
+	for _, word := range words {
+		if len(word) > 1 && word[0] == '-' && word[1] != '-' && strings.IndexByte(word[1:], flag) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeCommandWord 去掉引号并取路径末段，使 "/sbin/shutdown"、'"reboot"' 也能按命令名比较。
+func normalizeCommandWord(word string) string {
+	word = strings.Trim(word, "\"'")
+	if cut := strings.LastIndexByte(word, '/'); cut >= 0 {
+		word = word[cut+1:]
+	}
+	return word
+}
+
+// matchCommandName 返回 preview 命令位置上第一个命中 names 的命令名，未命中返回空串。
+// mkfs 同时覆盖 mkfs.ext4 这类带文件系统后缀的变体。
+func matchCommandName(preview string, names ...string) string {
+	for _, token := range commandNameTokens(preview) {
+		for _, name := range names {
+			if token == name || (name == "mkfs" && strings.HasPrefix(token, "mkfs.")) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 func guardDangerousCommand(payload commandArguments, config internalconfig.Config) error {
 	// deny 立即拒绝；allow 仅跳过审批确认（runCommand 层），不在守卫内短路——
 	// 高危命令守卫在 auto 模式下仍需生效（对齐 Electron 端 handler 硬检查语义）。
@@ -579,8 +671,14 @@ func guardDangerousCommand(payload commandArguments, config internalconfig.Confi
 		}
 	}
 	preview := strings.ToLower(strings.TrimSpace(payload.RawCommand + " " + payload.Command + " " + strings.Join(payload.Args, " ")))
+	// 命令名类关键词只匹配命令位置的词，避免参数、分支名、路径里出现同名子串被误拦。
+	if strings.TrimSpace(config.ApprovalMode) == "auto" {
+		if matched := matchCommandName(preview, "shutdown", "reboot", "killall", "mkfs"); matched != "" {
+			return newToolError("PERMISSION_DENIED", "检测到高风险命令（%s），请切换为每次确认后再执行", matched)
+		}
+	}
 	highRiskPatterns := []string{
-		"rm -rf /", "mkfs", "shutdown", "reboot", "dd if=", "killall", "sudo ",
+		"rm -rf /", "dd if=", "sudo ",
 		// Fork bomb 变体
 		":(){",                // bash 经典写法 :(){ :|:& };:
 		":|:&",                // bash fork bomb 管道递归片段（无空格变体）
@@ -591,7 +689,7 @@ func guardDangerousCommand(payload commandArguments, config internalconfig.Confi
 	}
 	for _, pattern := range highRiskPatterns {
 		if strings.Contains(preview, pattern) && strings.TrimSpace(config.ApprovalMode) == "auto" {
-			return newToolError("PERMISSION_DENIED", "检测到高风险命令，请切换到允许模式后再执行")
+			return newToolError("PERMISSION_DENIED", "检测到高风险命令（%s），请切换为每次确认后再执行", pattern)
 		}
 	}
 	// 反向 Shell 探测拦截：检测通过 shell 命令建立反向连接的行为。
@@ -717,7 +815,7 @@ func guardReverseShell(payload commandArguments, preview string) error {
 	}
 	for _, pattern := range reverseShellPatterns {
 		if strings.Contains(preview, pattern) {
-			return newToolError("PERMISSION_DENIED", "检测到反向 Shell 探测行为（%s），请切换到允许模式后再执行", pattern)
+			return newToolError("PERMISSION_DENIED", "检测到反向 Shell 探测行为（%s），请切换为每次确认后再执行", pattern)
 		}
 	}
 	return nil
@@ -752,7 +850,7 @@ func guardSensitiveFileAccess(payload commandArguments, preview string) error {
 	}
 	for _, fragment := range sensitivePathFragments {
 		if containsSensitiveFragment(preview, fragment) {
-			return newToolError("PERMISSION_DENIED", "检测到敏感文件访问（%s），请切换到允许模式后再执行", fragment)
+			return newToolError("PERMISSION_DENIED", "检测到敏感文件访问（%s），请切换为每次确认后再执行", fragment)
 		}
 	}
 	return nil
@@ -859,7 +957,7 @@ func guardSymlinkEscape(payload commandArguments, preview string) error {
 	}
 	for _, fragment := range sensitivePathFragmentsForGuard() {
 		if containsSensitiveFragment(preview, fragment) {
-			return newToolError("PERMISSION_DENIED", "检测到符号链接指向敏感路径（%s），请切换到允许模式后再执行", fragment)
+			return newToolError("PERMISSION_DENIED", "检测到符号链接指向敏感路径（%s），请切换为每次确认后再执行", fragment)
 		}
 	}
 	return nil
@@ -923,7 +1021,7 @@ func guardScriptSensitiveAccess(payload commandArguments, preview string) error 
 	}
 	for _, fragment := range sensitivePathFragmentsForGuard() {
 		if containsSensitiveFragment(preview, fragment) {
-			return newToolError("PERMISSION_DENIED", "检测到脚本语言访问敏感文件（%s），请切换到允许模式后再执行", fragment)
+			return newToolError("PERMISSION_DENIED", "检测到脚本语言访问敏感文件（%s），请切换为每次确认后再执行", fragment)
 		}
 	}
 	return nil
@@ -937,7 +1035,7 @@ func guardBase64Bypass(payload commandArguments, preview string) error {
 	if strings.Contains(preview, "base64 ") {
 		for _, fragment := range sensitivePathFragmentsForGuard() {
 			if containsSensitiveFragment(preview, fragment) {
-				return newToolError("PERMISSION_DENIED", "检测到通过 base64 编码访问敏感文件（%s），请切换到允许模式后再执行", fragment)
+				return newToolError("PERMISSION_DENIED", "检测到通过 base64 编码访问敏感文件（%s），请切换为每次确认后再执行", fragment)
 			}
 		}
 	}
@@ -950,7 +1048,7 @@ func guardBase64Bypass(payload commandArguments, preview string) error {
 		if strings.Contains(preview, p) {
 			for _, fragment := range sensitivePathFragmentsForGuard() {
 				if containsSensitiveFragment(preview, fragment) {
-					return newToolError("PERMISSION_DENIED", "检测到通过管道 base64 编码访问敏感文件（%s），请切换到允许模式后再执行", fragment)
+					return newToolError("PERMISSION_DENIED", "检测到通过管道 base64 编码访问敏感文件（%s），请切换为每次确认后再执行", fragment)
 				}
 			}
 		}
@@ -961,7 +1059,7 @@ func guardBase64Bypass(payload commandArguments, preview string) error {
 		if strings.Contains(preview, p) {
 			for _, fragment := range sensitivePathFragmentsForGuard() {
 				if containsSensitiveFragment(preview, fragment) {
-					return newToolError("PERMISSION_DENIED", "检测到通过编码绕过访问敏感文件（%s），请切换到允许模式后再执行", fragment)
+					return newToolError("PERMISSION_DENIED", "检测到通过编码绕过访问敏感文件（%s），请切换为每次确认后再执行", fragment)
 				}
 			}
 		}
@@ -991,7 +1089,7 @@ func guardNetworkDownload(payload commandArguments, preview string, config inter
 	}
 	for _, pattern := range downloadPatterns {
 		if strings.Contains(preview, pattern) {
-			return newToolError("PERMISSION_DENIED", "沙盒模式下不允许下载外部文件（%s），请关闭沙盒或切换到允许模式后再执行", pattern)
+			return newToolError("PERMISSION_DENIED", "沙盒模式下不允许下载外部文件（%s），请关闭沙盒或切换为每次确认后再执行", pattern)
 		}
 	}
 	return nil
@@ -1212,8 +1310,12 @@ func guardDestructiveActions(payload commandArguments, preview string) error {
 
 	// --- L3-25: 关机/重启 ---
 	// shutdown 和 reboot 已在 highRiskPatterns 中覆盖
-	// 补充 halt、poweroff、init 0/6
-	shutdownPatterns := []string{"halt", "poweroff", "init 0", "init 6"}
+	// 补充 halt、poweroff（仅匹配命令位置的词）、init 0/6
+	if matched := matchCommandName(preview, "halt", "poweroff"); matched != "" {
+		return newToolError("PERMISSION_DENIED",
+			"检测到关机/重启操作（%s），已拦截", matched)
+	}
+	shutdownPatterns := []string{"init 0", "init 6"}
 	for _, pattern := range shutdownPatterns {
 		if strings.Contains(preview, pattern) {
 			return newToolError("PERMISSION_DENIED",
