@@ -32,6 +32,9 @@ type ObserverHandlers struct {
 	OnSnapshot func(*provider.SessionMessageList) error
 	OnMetadata func(*provider.SessionExecutionMetadata) error
 	OnStatus   func(ObserverStatus) error
+	// OnHold 断流只是冻结/工具挂起/恢复中断而非结束时通知，同一段挂起期内只通知一次；
+	// reason 取 ObserverHoldNetwork、ObserverHoldWaiting 或 ObserverHoldResuming。
+	OnHold func(reason string) error
 }
 
 func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handlers ObserverHandlers) error {
@@ -55,8 +58,15 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 			return err
 		}
 	}
+	runID := metadata.ExecutingRunID
+	if runID == "" && observerHoldKind(metadata.RunStatus) != "" {
+		runID, err = c.heldObserverRunID(ctx, flowID, request.SessionID)
+		if err != nil {
+			return err
+		}
+	}
 	state, err := c.Store.UpdateObserver(request.SessionID, func(state *ObserverState) error {
-		if state.FlowID != flowID || state.RunID != metadata.ExecutingRunID || state.Closed {
+		if state.FlowID != flowID || state.RunID != runID || state.Closed {
 			state.AfterEventID = ""
 			state.SubscriptionID = ""
 			state.NeedsSnapshot = true
@@ -64,7 +74,7 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 			state.NetworkFreezeSeen = false
 		}
 		state.FlowID = flowID
-		state.RunID = metadata.ExecutingRunID
+		state.RunID = runID
 		state.ExecutionAttemptID = metadata.ExecutionAttemptID
 		state.Closed = false
 		if state.SubscriptionID == "" {
@@ -171,6 +181,8 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 		connectedAt := c.Store.now()
 		resync := false
 		closed := false
+		holdReported := false
+		holdReason := ""
 		for event := range stream {
 			if IsObserverProtocolViolation(event) {
 				streamCancel()
@@ -201,10 +213,16 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 				if info.ExecutionAttemptID != "" {
 					state.ExecutionAttemptID = info.ExecutionAttemptID
 				}
-				// 观察者自有冻结标记：主动 freeze 事件或 network 检查点均置位，
-				// 用户暂停/挂起不置位，其 close 仍是真终态。
+				// 观察者自有冻结标记：主动 freeze 事件、network 检查点或快照中的可续跑状态均置位。
+				// 冻结落地后服务端会释放执行锁，会话状态变为 ready/waiting 而非 network_freezing，
+				// 重连时冻结事件不再回放，必须靠快照状态重新置位；用户暂停不置位，其 close 仍是真终态。
+				hold := observerHoldKind(firstValue(event.Data, "run_status", "checkpoint_status"))
 				if info.NetworkFreeze || (info.CheckpointCreated && info.PauseReason == "network" && !info.RequiresUserResume) {
+					hold = ObserverHoldNetwork
+				}
+				if hold != "" {
 					state.NetworkFreezeSeen = true
+					holdReason = hold
 				}
 				return nil
 			})
@@ -236,6 +254,13 @@ func (c *Controller) Attach(ctx context.Context, request ObserverRequest, handle
 				// 已见冻结时不得优先于冻结标记直接判定完成。
 				observerFreeze := state.NetworkFreezeSeen
 				if observerFreeze {
+					if !holdReported && handlers.OnHold != nil {
+						if err := handlers.OnHold(holdReason); err != nil {
+							streamCancel()
+							return err
+						}
+					}
+					holdReported = true
 					if _, err := c.Store.UpdateObserver(request.SessionID, func(state *ObserverState) error {
 						state.NetworkFreezeSeen = false
 						return nil
@@ -318,7 +343,11 @@ func (c *Controller) pollObserver(ctx context.Context, state ObserverState, hand
 		}
 	}
 	if !metadata.Executing {
-		// run 已结束（网络冻结期 executing 仍为 true）：落地最终快照后关闭观察，避免无限轮询。
+		// 冻结/工具挂起期间服务端已释放执行锁（executing=false）但 run 仍可续跑，保持观察等原端续跑。
+		if observerHoldKind(metadata.RunStatus) != "" {
+			return nil
+		}
+		// run 已结束：落地最终快照后关闭观察，避免无限轮询。
 		if metadata.FlowID != "" {
 			state.FlowID = metadata.FlowID
 		}
@@ -354,6 +383,21 @@ func (c *Controller) pollObserver(ctx context.Context, state ObserverState, hand
 		return handlers.OnStatus(ObserverStatus{RunID: state.RunID, Polling: true, Failures: state.ConsecutiveFailures, StableConnections: state.StableConnections, PollingFallbacks: state.PollingFallbacks})
 	}
 	return nil
+}
+
+// heldObserverRunID 取冻结/工具挂起中的原 run：此时 run 已不在会话执行位上，
+// 会话接口不返回执行中的 run，取最近一条消息所属的 run。
+func (c *Controller) heldObserverRunID(ctx context.Context, flowID, sessionID string) (string, error) {
+	messages, err := c.loadObserverMessages(ctx, flowID, sessionID)
+	if err != nil {
+		return "", err
+	}
+	for index := len(messages.Items) - 1; index >= 0; index-- {
+		if runID := strings.TrimSpace(messages.Items[index].RunID); runID != "" {
+			return runID, nil
+		}
+	}
+	return "", nil
 }
 
 func (c *Controller) refreshObserverSnapshot(ctx context.Context, state ObserverState, handlers ObserverHandlers) error {

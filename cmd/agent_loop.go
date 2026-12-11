@@ -47,8 +47,6 @@ func (a *App) streamAgentLoopAttach(ctx context.Context, providerClient provider
 				}
 			case provider.EventError:
 				fmt.Fprintf(a.stderr, "远程执行错误: %s\n", stringMapValue(event.Data, "error"))
-			case provider.EventClose:
-				fmt.Fprintln(a.stdout, "\n远程执行观察已结束。")
 			}
 			return nil
 		},
@@ -59,12 +57,29 @@ func (a *App) streamAgentLoopAttach(ctx context.Context, providerClient provider
 			polling = status.Polling
 			return nil
 		},
+		OnHold: func(reason string) error {
+			fmt.Fprintln(a.stderr, observerHoldNote(reason))
+			return nil
+		},
 	})
 	if errors.Is(err, context.Canceled) {
 		fmt.Fprintln(a.stdout, "\n已退出只读观察，远程执行未被停止。")
 		return nil
 	}
+	if err == nil {
+		fmt.Fprintln(a.stdout, "\n远程执行观察已结束。")
+	}
 	return err
+}
+
+func observerHoldNote(reason string) string {
+	switch reason {
+	case agentloop.ObserverHoldWaiting:
+		return "远程执行正在等待原端提交工具结果，继续观察。"
+	case agentloop.ObserverHoldResuming:
+		return "远程执行恢复中断，等待原端再次恢复，继续观察。"
+	}
+	return "远程执行因网络中断已冻结，等待原端续跑，继续观察。"
 }
 
 func (a *App) runAgentLoop(ctx context.Context, args []string) error {

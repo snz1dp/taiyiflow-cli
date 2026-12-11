@@ -103,6 +103,29 @@ func (s *Store) CloseObserver(sessionID string) (ObserverState, error) {
 	})
 }
 
+// ObserverHoldNetwork 网络冻结：run 已因网络中断落地检查点，等待原端续跑。
+const ObserverHoldNetwork = "network"
+
+// ObserverHoldWaiting 工具挂起：run 在等待原端提交工具结果。
+const ObserverHoldWaiting = "waiting"
+
+// ObserverHoldResuming 恢复已被认领但中途断开：租约过期前会话停在恢复中，原端可再次恢复。
+const ObserverHoldResuming = "resuming"
+
+// observerHoldKind 判定会话已释放执行锁但 run 仍可续跑的状态；
+// 用户暂停（paused）不在其列，观察按结束处理。
+func observerHoldKind(status string) string {
+	switch status {
+	case "network_freezing", "ready":
+		return ObserverHoldNetwork
+	case "waiting":
+		return ObserverHoldWaiting
+	case "resuming":
+		return ObserverHoldResuming
+	}
+	return ""
+}
+
 func ObserverBackoff(failures int) time.Duration {
 	if failures <= 1 {
 		return ObserverInitialBackoff

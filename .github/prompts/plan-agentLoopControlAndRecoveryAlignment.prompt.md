@@ -154,7 +154,7 @@ attach-flow / run_snapshot / resync_required / heartbeat / close
 agent_loop_checkpoint_created / 其他普通活动事件
 ```
 
-游标优先级：`data.event_id`、SSE `id:`、`run_snapshot.current_event_id`。`resync_required` 必须清游标并全量刷新；`close` 是明确终态。observer 收到任何客户端工具执行事件都应视为协议异常并拒绝执行，不能复用原端工具回调路径。
+游标优先级：`data.event_id`、SSE `id:`、`run_snapshot.current_event_id`。`resync_required` 必须清游标并全量刷新。`close {run_finished:true}` 在 run 真正结束、网络冻结落地和工具挂起时都会下发，不能单独作为完成依据，须结合会话的可续跑状态判定（见阶段 F 第 9 条）。observer 收到任何客户端工具执行事件都应视为协议异常并拒绝执行，不能复用原端工具回调路径。
 
 ## 4. 目标与非目标
 
@@ -347,11 +347,12 @@ ObserverCursor:
    `executing/executing_run_id/execution_attempt_id/run_status/origin_client_id/origin_device_id/current_event_id/current_event_seq`。
 2. observer 使用独立 client ID（原 ID 有界截断后追加 `:observer`），生成并复用 subscription ID。
 3. 以 `execution_mode=attach` 接入，按事件 ID 推进游标；断线后使用 `after_event_id` 重连。
-4. `run_snapshot` 和 `resync_required` 通过会话消息全量刷新校正展示；resync 时清游标，不去猜测缺失事件。
+4. `run_snapshot` 和 `resync_required` 通过会话消息全量刷新校正展示；resync 时清游标，不去猜测缺失事件。快照状态属于可续跑挂起（见第 9 条）时消息不再变化，不重复刷新。
 5. observer 不执行客户端工具、不提交工具结果、不自动 resume、不改变原端恢复意图。
 6. clean close、连续失败、稳定连接时长和轮询降级分别计数；退避、降级阈值写成可测试常量，不照搬桌面魔法数而不测。
 7. 用户显式 resume/pause/cancel 或原端网络恢复开始时暂停 observer，避免 observer 与恢复流同时成为会话状态写入源。
 8. TUI 提供 attach/detach 和远程状态展示；非交互模式提供只读 attach 入口。命令帮助必须明确 attach 不会恢复执行。
+9. 冻结/挂起期间继续观察。服务端在网络冻结或工具挂起落地后释放执行锁，会话返回 `executing=false`，`run_status` 为 `network_freezing`/`ready`（网络冻结）、`waiting`（等待原端提交工具结果）或 `resuming`（恢复被认领后中断，租约到期前原端不能再次恢复）。observer 在重连快照和轮询兜底中据此保持观察并按退避重连，等原端续跑后重新接入；只有用户暂停（`paused`）和终态（`completed`/`failed`/`cancelled`/`expired`）才结束观察。此时会话不再返回执行中的 run，新发起 attach 取最近一条消息所属的 run 作为观察目标。
 
 完成标准：跨进程观察能续接、重同步和终止，且全程没有本地工具副作用。
 
@@ -487,7 +488,7 @@ A 协议模型
 | C 用户控制与本地停止 | 已完成 | pause/cancel 持久化意图、稳定 request ID、cancel 优先和 detached cancel；忙碌时 `/pause`、`/cancel`、`/resume`、`/detach` 不排队，`/cancel` 同时取消本地流 |
 | D 工具补偿与网络恢复 | 已完成 | 工具结果先落 0600 持久队列再上报，保留 created_at、attempts 和退避；迟到拒绝删除；恢复前先补报并校验网络检查点 |
 | E worker 恢复闭环 | 已完成 | 声明 `agent_loop.resume.v1`，通知去重、ready ACK、检查点状态、主动发现、primary 避让、跨进程 claim 和共享并发限制 |
-| F attach 只读观察 | 已完成 | 独立 observer 身份与游标、快照/续接/resync/close、工具事件 fail-closed、退避与轮询降级；提供非交互 attach 和 TUI `/attach`、`/detach` |
+| F attach 只读观察 | 已完成 | 独立 observer 身份与游标、快照/续接/resync/close、工具事件 fail-closed、退避与轮询降级；提供非交互 attach 和 TUI `/attach`、`/detach`；冻结/工具挂起期间保持观察（见 11.4） |
 | G Runtime 停止与安全 | 已完成 | Unix 进程组与 Windows 进程树取消覆盖原始命令、沙盒包装和后台重试；未知权限动作 fail-closed，执行前重新评估策略，保留既有高危检查 |
 
 ### 11.2 已执行的自动验证
@@ -516,3 +517,18 @@ git diff --check
 代码实施和自动测试任务已闭环，但不以此替代真实环境验收。第 8.2 节的真实 SSE/WS 多端 UI、真实断网、长模型/长工具、跨进程通知竞争、迟到工具结果及远程子任务场景仍由用户在现有环境自测；发现问题时只在本文件追加实测证据和修复记录，不另建同事项计划。
 
 本轮未创建 Git commit，未推送远端。
+
+### 11.4 观察端冻结/挂起重连修复记录（2026-12-11）
+
+问题：网络冻结后观察端只能扛住带冻结信号的那一次断流。重连时冻结事件已不在回放窗口内，随后的 `close {run_finished:true}` 被当成真终态，观察在重连 1 次后退出；轮询兜底一见 `executing=false` 也关闭观察。原端续跑时已没有观察端在线。
+
+后端证据（`taiyiflow` 与 `taiyiflow-dev` 一致，均为读代码与后台单测，未在运行中的后端实测）：
+
+- `services/agent_loop/events.py`：订阅收口统一下发 `close {run_finished:true}`，冻结与真正结束是同一种包；attach 回放只取数据库游标之后的事件，冻结期间不回放冻结事件，但每次 attach 都先下发带 `run_status` 的 `run_snapshot`。
+- `services/database/models/session/crud.py`：请求终态调用 `release_session_execution`，会话变为 `executing=false`、`executing_run_id=null`，`run_status` 跟随活跃检查点状态。
+- 后台单测 `tests/unit/services/agent_loop/test_model_failure_freeze_real_connection.py` 断言冻结后会话为 `executing is False`、`run_status == ready`。
+- `services/database/models/agent_loop/crud.py`：恢复认领检查点时置 `resuming` 并持有 300 秒租约，恢复中途断开后会话停在 `resuming`，租约到期后才能被再次认领。
+
+修复：CLI 观察端按阶段 F 第 9 条，在重连快照和轮询兜底中识别 `network_freezing`/`ready`/`waiting`/`resuming` 并保持观察；用户暂停与终态仍结束观察；冻结后新发起 attach 从最近一条消息定位原 run；冻结/挂起导致的断开提示“继续观察”，“远程执行观察已结束”只在观察真正结束时显示。
+
+验证：`go test ./... -count=1` 全部通过；`internal/agentloop/observer_attach_test.go` 覆盖四种可续跑状态下的重连、用户暂停退出、轮询等待到真正结束、冻结后新发起 attach。真实断网与原端续跑场景仍待用户按 11.3 自测。
