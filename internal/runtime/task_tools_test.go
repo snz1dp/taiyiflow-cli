@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1376,4 +1378,67 @@ func respondTestLSP(writer io.Writer, id int, result any) {
 	_, _ = io.WriteString(writer, stringValue(len(body)))
 	_, _ = io.WriteString(writer, "\r\n\r\n")
 	_, _ = writer.Write(body)
+}
+
+// 并发启动时任务输出偶发丢失的回归测试：进程退出后若先 Wait 再读管道，管道读端会被 Wait 关闭，剩余输出丢失。
+func TestBackgroundTaskConcurrentStartKeepsStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test uses POSIX shell")
+	}
+	t.Setenv(config.RootDirEnvName(), t.TempDir())
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: t.TempDir(), ApprovalMode: "auto"}
+
+	const workers = 8
+	const rounds = 15
+	taskIDs := make([][]string, workers)
+	var startGroup sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		startGroup.Add(1)
+		go func(worker int) {
+			defer startGroup.Done()
+			taskIDs[worker] = make([]string, rounds)
+			for round := 0; round < rounds; round++ {
+				result, err := runtimeClient.shellExec(context.Background(), config, map[string]any{
+					"raw_command": fmt.Sprintf("echo marker-%d-%d", worker, round),
+					"background":  true,
+				})
+				if err != nil {
+					t.Errorf("start background task failed: %v", err)
+					continue
+				}
+				taskIDs[worker][round] = stringValue(result["task_id"])
+			}
+		}(worker)
+	}
+	startGroup.Wait()
+
+	lost := []string{}
+	for worker, ids := range taskIDs {
+		for round, taskID := range ids {
+			if taskID == "" {
+				continue
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			output := map[string]any(nil)
+			for time.Now().Before(deadline) {
+				var err error
+				output, err = runtimeClient.taskOutput(config, map[string]any{"task_id": taskID})
+				if err != nil {
+					t.Fatalf("taskOutput failed: %v", err)
+				}
+				if stringValue(output["status"]) != "running" {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			marker := fmt.Sprintf("marker-%d-%d", worker, round)
+			if !strings.Contains(stringValue(output["stdout"]), marker) {
+				lost = append(lost, fmt.Sprintf("task=%s status=%s stdout=%q", taskID, stringValue(output["status"]), stringValue(output["stdout"])))
+			}
+		}
+	}
+	if len(lost) > 0 {
+		t.Fatalf("%d/%d 个后台任务未拿到完整输出，样例: %v", len(lost), workers*rounds, lost[:min(len(lost), 3)])
+	}
 }
