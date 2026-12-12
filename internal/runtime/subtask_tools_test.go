@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 
+	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/computerbridge"
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
 	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/provider"
 )
@@ -958,5 +960,48 @@ func TestSplitThinkingContent(t *testing.T) {
 				t.Errorf("text = %q, want %q", gotText, tt.wantText)
 			}
 		})
+	}
+}
+
+type staticMCPRegistry struct {
+	servers map[string]any
+}
+
+func (r staticMCPRegistry) ClientMCPServers() map[string]any { return r.servers }
+
+func (r staticMCPRegistry) CallTool(context.Context, string, string, map[string]any) (any, error) {
+	return nil, fmt.Errorf("not implemented")
+}
+
+func (r staticMCPRegistry) HasServer(serverName string) bool {
+	_, ok := r.servers[serverName]
+	return ok
+}
+
+// TestSubtaskFeaturesSnapshotSkipsComputerDiagnosis 验证能力快照只收集 MCP 服务名称，
+// 不构建完整工具定义，因此不会触发桌面操作能力诊断（macOS 上需启动子进程）。
+func TestSubtaskFeaturesSnapshotSkipsComputerDiagnosis(t *testing.T) {
+	diagnoseCalls := 0
+	restore := sharedComputerToolManager.SetPlatformDiagnoseForTest(func() computerbridge.Status {
+		diagnoseCalls++
+		return computerbridge.Status{Platform: "test"}
+	})
+	t.Cleanup(restore)
+
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	runtimeClient.SetMCPRegistry(staticMCPRegistry{servers: map[string]any{
+		"docs":  []any{},
+		"local": []any{},
+	}})
+
+	features := runtimeClient.buildSubtaskFeaturesPayload()
+	rawNames, _ := features["client_mcp_server_names"].([]string)
+	names := append([]string(nil), rawNames...)
+	sort.Strings(names)
+	if diagnoseCalls != 0 {
+		t.Fatalf("expected features snapshot to skip computer diagnosis, got %d calls", diagnoseCalls)
+	}
+	if strings.Join(names, ",") != "docs,"+localToolServerName {
+		t.Fatalf("unexpected mcp server names: %v", names)
 	}
 }

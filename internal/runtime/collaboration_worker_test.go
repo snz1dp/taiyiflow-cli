@@ -663,7 +663,10 @@ func TestRunCollaborationWorkerFetchesRecentTasksAndReportsLifecycle(t *testing.
 	}
 
 	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	// 隔离技能目录：路径权限解析会扫描技能目录，耗时随本机已安装技能数量变化。
+	t.Setenv("SNZ1DP_HOME", filepath.Join(tempDir, "cli-home"))
 	config := internalconfig.Default()
+	config.Skills.Directory = filepath.Join(tempDir, "skills")
 	config.ClientID = "cli-123"
 	config.DeviceID = "device-456"
 	config.Workdir = tempDir
