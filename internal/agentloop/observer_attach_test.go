@@ -261,6 +261,144 @@ func TestAttachUserPauseCloseStillCloses(t *testing.T) {
 	}
 }
 
+func observerHeldSnapshotStream(status string) <-chan provider.StreamEvent {
+	return observerEvents(
+		provider.StreamEvent{Type: provider.EventMessage, Data: map[string]any{
+			"name": "run_snapshot", "run_id": "run-1", "run_status": status, "current_event_id": "event-3",
+			"checkpoint": map[string]any{"id": "checkpoint-1", "status": status},
+		}},
+		provider.StreamEvent{Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1", "run_finished": true}},
+	)
+}
+
+func observerHeldExecution(status string) *provider.SessionExecutionMetadata {
+	return &provider.SessionExecutionMetadata{
+		FlowID: "flow-1", SessionID: "session-1", Executing: false, RunStatus: status,
+	}
+}
+
+func observerFreezeCloseStream() <-chan provider.StreamEvent {
+	return observerEvents(
+		provider.StreamEvent{ID: "event-1", Type: provider.EventMessage, Data: map[string]any{
+			"name": "agent_loop_network_freeze_requested", "run_id": "run-1", "run_status": "network_freezing",
+		}},
+		provider.StreamEvent{ID: "event-2", Type: provider.EventClose, Data: map[string]any{"name": "close", "run_id": "run-1", "run_finished": true}},
+	)
+}
+
+func TestAttachReconnectKeepsObservingWhileHeld(t *testing.T) {
+	for _, test := range []struct{ status, reason string }{
+		{"network_freezing", ObserverHoldNetwork},
+		{"ready", ObserverHoldNetwork},
+		{"waiting", ObserverHoldWaiting},
+		{"resuming", ObserverHoldResuming},
+	} {
+		t.Run(test.status, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			held := observerHeldSnapshotStream(test.status)
+			fake := &fakeProvider{execution: observerMetadata(), streams: []<-chan provider.StreamEvent{observerEvents(), held, held, held}}
+			controller := NewController(fake, store)
+			ctx, cancel := context.WithCancel(context.Background())
+			controller.Sleep = func(ctx context.Context, _ time.Duration) error {
+				if len(fake.requests) >= 3 {
+					cancel()
+				}
+				return ctx.Err()
+			}
+			var holds []string
+			err := controller.Attach(ctx, ObserverRequest{SessionID: "session-1", ClientID: "client-1"}, ObserverHandlers{
+				OnHold: func(reason string) error { holds = append(holds, reason); return nil },
+			})
+			if !errors.Is(err, context.Canceled) || len(fake.requests) < 3 {
+				t.Fatalf("held run must keep reconnecting: requests=%d err=%v", len(fake.requests), err)
+			}
+			if len(holds) != 1 || holds[0] != test.reason {
+				t.Fatalf("hold must be reported once per hold: %v", holds)
+			}
+			for _, request := range fake.requests {
+				if request.ExecutionMode != provider.ExecutionModeAttach {
+					t.Fatalf("observer must never resume the run: %#v", request)
+				}
+			}
+		})
+	}
+}
+
+func TestAttachReconnectClosesAfterUserPause(t *testing.T) {
+	store := NewStore(t.TempDir())
+	paused := observerHeldSnapshotStream("paused")
+	fake := &fakeProvider{execution: observerMetadata(), streams: []<-chan provider.StreamEvent{
+		observerEvents(), paused, paused,
+	}}
+	controller := NewController(fake, store)
+	controller.Sleep = func(context.Context, time.Duration) error { return nil }
+	if err := controller.Attach(context.Background(), ObserverRequest{SessionID: "session-1"}, ObserverHandlers{}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.LoadObserver("session-1")
+	if err != nil || !state.Closed || len(fake.requests) != 2 {
+		t.Fatalf("user pause must still close the observer: requests=%d state=%#v err=%v", len(fake.requests), state, err)
+	}
+}
+
+func TestAttachPollingKeepsObservingWhileHeld(t *testing.T) {
+	store := NewStore(t.TempDir())
+	metadata := observerMetadata()
+	fake := &fakeProvider{execution: metadata, streams: []<-chan provider.StreamEvent{
+		observerFreezeCloseStream(), observerEvents(), observerEvents(), observerEvents(), observerEvents(), observerEvents(),
+	}}
+	controller := NewController(fake, store)
+	controller.Sleep = func(context.Context, time.Duration) error {
+		if len(fake.requests) >= 6 {
+			metadata.RunStatus = "completed"
+		}
+		return nil
+	}
+	if err := controller.Attach(context.Background(), ObserverRequest{SessionID: "session-1"}, ObserverHandlers{
+		OnEvent: func(event provider.StreamEvent) error {
+			if event.Type == provider.EventClose {
+				*metadata = *observerHeldExecution("ready")
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.LoadObserver("session-1")
+	if err != nil || !state.Closed || state.PollingFallbacks < 3 {
+		t.Fatalf("held run must be polled until it really ends: %#v %v", state, err)
+	}
+}
+
+func TestAttachFreshAttachOnHeldSession(t *testing.T) {
+	store := NewStore(t.TempDir())
+	held := observerHeldSnapshotStream("ready")
+	fake := &fakeProvider{
+		execution: observerHeldExecution("ready"),
+		messages:  &provider.SessionMessageList{Items: []provider.SessionMessage{{ID: "message-1", RunID: "run-1"}}},
+		streams:   []<-chan provider.StreamEvent{held, held, held},
+	}
+	controller := NewController(fake, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	controller.Sleep = func(context.Context, time.Duration) error {
+		if len(fake.requests) >= 2 {
+			cancel()
+		}
+		return nil
+	}
+	err := controller.Attach(ctx, ObserverRequest{SessionID: "session-1", ClientID: "client-1"}, ObserverHandlers{})
+	if !errors.Is(err, context.Canceled) || len(fake.requests) < 2 {
+		t.Fatalf("held run must be located and observed: requests=%d err=%v", len(fake.requests), err)
+	}
+	if fake.requests[0].RunID != "run-1" {
+		t.Fatalf("held run must be located from the latest message: %#v", fake.requests[0])
+	}
+	state, err := store.LoadObserver("session-1")
+	if err != nil || state.Closed {
+		t.Fatalf("held run must not be reported as finished: %#v %v", state, err)
+	}
+}
+
 func TestAttachStableConnectionResetsFailures(t *testing.T) {
 	store := NewStore(t.TempDir())
 	now := time.Date(2026, 11, 14, 9, 0, 0, 0, time.UTC)

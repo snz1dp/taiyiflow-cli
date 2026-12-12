@@ -18,6 +18,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
+	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/wstest"
 )
 
 // TestCollaborationWorkerLicenseTerminalLimitError 验证 connection.error 携带
@@ -173,11 +174,9 @@ func TestCollaborationWorkerLicenseLimitUsesSlowReconnect(t *testing.T) {
 		cancel()
 		t.Fatal("expected first license-limit rejection within 5s")
 	}
-	// 首次拒绝后再观察一个窗口：慢速下限 60s 内不应出现第二次重连。
-	// 注意：gobwas/ws 拨号器在握手竞态下可能内部重试，产生毫秒级间隔的
-	// 额外 TCP 连接（非 worker 重连循环行为）。因此断言口径为：
-	// 观察窗口内不存在“距首次建连超过常规重连间隔、但小于慢速下限”的连接，
-	// 即 worker 层没有按 1ms 常规间隔发起第二次重连。
+	// 首次拒绝后再观察一个窗口：慢速下限 60s 内不应出现 worker 发起的第二次重连。
+	// 若 worker 丢掉握手后紧跟的首帧，会把授权超限误判为普通断线，按 1ms 常规间隔反复建连；
+	// 首帧与握手响应同批到达的场景由 TestCollaborationWorkerReadsFrameBufferedDuringHandshake 确定性覆盖。
 	time.Sleep(300 * time.Millisecond)
 	connMu.Lock()
 	times := append([]time.Time(nil), connTimes...)
@@ -216,5 +215,61 @@ func TestCollaborationWorkerLicenseLimitUsesSlowReconnect(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected worker to exit after context cancellation")
+	}
+}
+
+// TestCollaborationWorkerReadsFrameBufferedDuringHandshake 验证握手响应与首帧同批到达时
+// worker 仍能读到首帧。gobwas/ws 的 Dialer 会把此时已到达的帧字节读进它返回的 bufio.Reader，
+// worker 若直接从 net.Conn 读取就会丢掉这一帧。
+func TestCollaborationWorkerReadsFrameBufferedDuringHandshake(t *testing.T) {
+	payload, err := json.Marshal(map[string]any{
+		"type":  collaborationMessageType,
+		"event": collaborationEventConnectionError,
+		"payload": map[string]any{
+			"message":    "平台在线终端数已达授权上限（6），当前在线 6 个连接",
+			"error_code": "license_terminal_limit",
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload failed: %v", err)
+	}
+	addr, accepted := wstest.HandshakeThenFrame(t, payload)
+
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	config := internalconfig.Default()
+	config.BackendBaseURL = "http://" + addr
+	config.AccessToken = "access-1"
+	config.ClientID = "cli-123"
+	config.DeviceID = "device-456"
+	limitLogs := make(chan string, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = runtimeClient.RunCollaborationWorker(ctx, &subtaskProviderStub{}, &config, CollaborationWorkerOptions{
+			ReconnectDelay: time.Millisecond,
+			PingInterval:   time.Hour,
+			Logf: func(format string, args ...any) {
+				if line := fmt.Sprintf(format, args...); strings.Contains(line, "授权终端数上限") {
+					select {
+					case limitLogs <- line:
+					default:
+					}
+				}
+			},
+		})
+	}()
+
+	select {
+	case <-limitLogs:
+	case <-time.After(5 * time.Second):
+		t.Fatal("握手后紧跟的首帧未被读取：5 秒内未收到授权超限消息")
+	}
+	// 取走首次建连的记录，之后不应再有新的建连。
+	<-accepted
+	cancel()
+	select {
+	case <-time.After(500 * time.Millisecond):
+	case <-accepted:
+		t.Fatal("读到首帧后不应重连")
 	}
 }

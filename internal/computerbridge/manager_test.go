@@ -5,6 +5,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
 )
 
 type mouseEventCall struct {
@@ -522,5 +525,40 @@ func TestBuildDarwinPasteShortcutScriptUsesCommandVWithDelay(t *testing.T) {
 	}
 	if !strings.Contains(script, "delay 0.35") {
 		t.Fatalf("expected paste shortcut script to wait briefly before clipboard restore, got %q", script)
+	}
+}
+
+// TestManagerDiagnoseCachesPlatformStatus 验证平台诊断结果在缓存有效期内复用，
+// 过期后重新诊断；禁用配置不读写缓存，调用方修改返回值也不影响缓存。
+func TestManagerDiagnoseCachesPlatformStatus(t *testing.T) {
+	enabled := true
+	disabled := false
+	calls := 0
+	manager := NewManager()
+	manager.platformDiag = func() Status {
+		calls++
+		return Status{Platform: "test", Capabilities: []Capability{{ToolName: toolScreenshot, Available: true}}}
+	}
+
+	first := manager.Diagnose(internalconfig.ComputerConfig{Enabled: &enabled})
+	second := manager.Diagnose(internalconfig.ComputerConfig{Enabled: &enabled})
+	if calls != 1 {
+		t.Fatalf("expected platform diagnosis to run once within cache TTL, got %d", calls)
+	}
+	first.Capabilities[0].Available = false
+	if !second.Capabilities[0].Available {
+		t.Fatal("expected cached capabilities to be isolated from returned status")
+	}
+
+	if status := manager.Diagnose(internalconfig.ComputerConfig{Enabled: &disabled}); status.Available {
+		t.Fatal("expected disabled computer config to report unavailable")
+	}
+
+	manager.mu.Lock()
+	manager.cachedAt = time.Now().Add(-diagnoseCacheTTL)
+	manager.mu.Unlock()
+	_ = manager.Diagnose(internalconfig.ComputerConfig{Enabled: &enabled})
+	if calls != 2 {
+		t.Fatalf("expected platform diagnosis to run again after cache TTL, got %d", calls)
 	}
 }

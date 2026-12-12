@@ -15,6 +15,7 @@ import (
 
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
 	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/provider"
+	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/wstest"
 )
 
 func TestNewClientUsesUnlimitedTimeoutForStreamRequests(t *testing.T) {
@@ -1442,5 +1443,48 @@ func TestSetStreamProtocolNormalizesWsAlias(t *testing.T) {
 	client.SetStreamProtocol("ws")
 	if got := client.effectiveStreamProtocol(); got != internalconfig.StreamProtocolWebSocket {
 		t.Fatalf("expected websocket after SetStreamProtocol(ws), got %q", got)
+	}
+}
+
+// TestStreamWebSocketReadsFramesBufferedDuringHandshake 验证握手响应与首帧同批到达时
+// 流式链路仍能读到首帧。gobwas/ws 的 Dialer 会把此时已到达的帧字节读进它返回的 bufio.Reader，
+// 若直接从 net.Conn 读取就会丢掉这些帧。
+func TestStreamWebSocketReadsFramesBufferedDuringHandshake(t *testing.T) {
+	addr, _ := wstest.HandshakeThenFrame(t,
+		[]byte(`{"event":"message","data":{"chunk":"首帧"}}`),
+		[]byte(`{"event":"close","data":{}}`),
+	)
+	client := NewClient("http://"+addr, "test-key")
+	client.SetStreamProtocol(internalconfig.StreamProtocolWebSocket)
+
+	stream, _, err := client.Stream(context.Background(), provider.StreamRequest{
+		FlowID:    "flow-1",
+		SessionID: "session-1",
+		Input:     "你好",
+	})
+	if err != nil {
+		t.Fatalf("Stream returned error: %v", err)
+	}
+
+	var events []provider.StreamEvent
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+collect:
+	for {
+		select {
+		case event, ok := <-stream:
+			if !ok {
+				break collect
+			}
+			events = append(events, event)
+			if event.Type == provider.EventClose {
+				break collect
+			}
+		case <-timer.C:
+			t.Fatalf("握手后紧跟的帧未被读取: 5 秒内未收到 close 事件，已收到 %+v", events)
+		}
+	}
+	if len(events) != 2 || events[0].Type != provider.EventMessage || events[0].Data["chunk"] != "首帧" {
+		t.Fatalf("expected message then close, got %+v", events)
 	}
 }

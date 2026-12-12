@@ -54,7 +54,7 @@ func (a *App) runTUIAgentLoopAttach(ctx context.Context, providerClient provider
 	assistantRenderState := tuiAssistantRenderState{}
 	lastMetadata := ""
 	polling := false
-	return controller.Attach(ctx, agentloop.ObserverRequest{
+	err = controller.Attach(ctx, agentloop.ObserverRequest{
 		FlowID: flowID, SessionID: sessionID, ClientID: config.ClientID, DeviceID: config.DeviceID,
 	}, agentloop.ObserverHandlers{
 		OnMetadata: func(metadata *provider.SessionExecutionMetadata) error {
@@ -95,12 +95,18 @@ func (a *App) runTUIAgentLoopAttach(ctx context.Context, providerClient provider
 				}
 			case provider.EventError:
 				emit(tui.Event{Kind: tui.EventErrorNote, Text: stringMapValue(event.Data, "error")})
-			case provider.EventClose:
-				emit(tui.Event{Kind: tui.EventSystemNote, Text: "远程执行观察已结束。"})
 			}
 			return nil
 		},
+		OnHold: func(reason string) error {
+			emit(tui.Event{Kind: tui.EventProgressNote, Text: observerHoldNote(reason)})
+			return nil
+		},
 	})
+	if err == nil {
+		emit(tui.Event{Kind: tui.EventSystemNote, Text: "远程执行观察已结束。"})
+	}
+	return err
 }
 
 func (a *App) runTUI(ctx context.Context, args []string) error {

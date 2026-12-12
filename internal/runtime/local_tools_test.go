@@ -5,15 +5,21 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/computerbridge"
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
@@ -1730,6 +1736,42 @@ func TestPermissionRuleAskAndAllowShellExec(t *testing.T) {
 	}
 }
 
+// 并发执行时输出偶发丢失的回归测试：进程退出后若先 Wait 再读管道，管道读端会被 Wait 关闭，剩余输出丢失。
+func TestShellCommandConcurrentExecutionKeepsStdout(t *testing.T) {
+	config := internalconfig.Config{Workdir: t.TempDir(), ApprovalMode: "auto"}
+	const workers = 8
+	const rounds = 15
+	var mutex sync.Mutex
+	lost := []string{}
+	var waitGroup sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		waitGroup.Add(1)
+		go func(worker int) {
+			defer waitGroup.Done()
+			runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+			for round := 0; round < rounds; round++ {
+				marker := fmt.Sprintf("marker-%d-%d", worker, round)
+				result, err := runtimeClient.ExecuteShellCommand(context.Background(), config, "echo "+marker)
+				if err != nil {
+					mutex.Lock()
+					lost = append(lost, fmt.Sprintf("err=%v", err))
+					mutex.Unlock()
+					continue
+				}
+				if !strings.Contains(stringValue(result["stdout"]), marker) {
+					mutex.Lock()
+					lost = append(lost, fmt.Sprintf("stdout=%q exit_code=%v", stringValue(result["stdout"]), result["exit_code"]))
+					mutex.Unlock()
+				}
+			}
+		}(worker)
+	}
+	waitGroup.Wait()
+	if len(lost) > 0 {
+		t.Fatalf("%d/%d 次命令未拿到完整输出，样例: %v", len(lost), workers*rounds, lost[:min(len(lost), 3)])
+	}
+}
+
 func TestExecuteClientToolPayloadAutoModeBypassesAskRuleForFileEdit(t *testing.T) {
 	tempDir := t.TempDir()
 	filePath := filepath.Join(tempDir, "notes.txt")
@@ -2727,6 +2769,160 @@ func TestMatchGlobBraceWithSegments(t *testing.T) {
 		got := matchGlob(tc.pattern, tc.path)
 		if got != tc.want {
 			t.Errorf("matchGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestSearchFilesRipgrepExcludesDefaultDirs(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
+	tempDir := t.TempDir()
+	searchFixture := map[string]string{
+		"node_modules/pkg/dep.js":   "searchfixturedirecthit",
+		"src/main.js":               "searchfixturedirecthit",
+		"src/generated/ignored.txt": "searchfixtureexcludehit",
+	}
+	for relPath, content := range searchFixture {
+		fullPath := filepath.Join(tempDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatalf("mkdir failed: %v", err)
+		}
+		if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+	runtimeClient := NewClientRuntime(strings.NewReader("y\n"), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto"}
+
+	search := func(arguments map[string]any) map[string]any {
+		t.Helper()
+		result, err := runtimeClient.searchFilesLocal(context.Background(), config, arguments)
+		if err != nil {
+			t.Fatalf("search_files failed: %v", err)
+		}
+		if got := stringValue(result["engine"]); got != "ripgrep" {
+			t.Fatalf("engine = %q, want ripgrep", got)
+		}
+		return result
+	}
+	matchPaths := func(result map[string]any) []string {
+		paths := []string{}
+		for _, item := range result["matches"].([]map[string]any) {
+			paths = append(paths, stringValue(item["relative_path"]))
+		}
+		sort.Strings(paths)
+		return paths
+	}
+
+	if got := matchPaths(search(map[string]any{"pattern": "searchfixturedirecthit"})); !reflect.DeepEqual(got, []string{"src/main.js"}) {
+		t.Errorf("默认应排除 node_modules，实际命中 %v", got)
+	}
+	if got := matchPaths(search(map[string]any{"pattern": "searchfixturedirecthit", "includeExcludedDirs": true})); !reflect.DeepEqual(got, []string{"node_modules/pkg/dep.js", "src/main.js"}) {
+		t.Errorf("includeExcludedDirs=true 应搜索 node_modules，实际命中 %v", got)
+	}
+	if got := matchPaths(search(map[string]any{"pattern": "searchfixtureexcludehit", "excludePatterns": []any{"src/generated"}})); len(got) != 0 {
+		t.Errorf("excludePatterns 应传给 ripgrep，实际命中 %v", got)
+	}
+}
+
+func TestSearchFilesRipgrepTimeoutDoesNotFallBackToGo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 shell 脚本形式的假 rg")
+	}
+	tempDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+	script := "#!/bin/sh\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(filepath.Join(fakeBinDir, "rg"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake rg failed: %v", err)
+	}
+	t.Setenv("PATH", fakeBinDir)
+	// 在默认排除目录内放置命中内容：若超时后错误地回退到 Go 实现，这里会被搜到
+	excludedPath := filepath.Join(tempDir, "node_modules", "dep.txt")
+	if err := os.MkdirAll(filepath.Dir(excludedPath), 0o755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	if err := os.WriteFile(excludedPath, []byte("searchfixturetimeouthit"), 0o644); err != nil {
+		t.Fatalf("write file failed: %v", err)
+	}
+
+	runtimeClient := NewClientRuntime(strings.NewReader("y\n"), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto"}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	result, err := runtimeClient.searchFilesLocal(ctx, config, map[string]any{"pattern": "searchfixturetimeouthit"})
+	elapsed := time.Since(started)
+
+	if result != nil {
+		t.Fatalf("超时后不应返回结果，实际 %+v", result)
+	}
+	var toolErr toolError
+	if !errors.As(err, &toolErr) || toolErr.Code != "EXECUTION_FAILED" || !strings.Contains(toolErr.Message, "文件搜索超过") {
+		t.Fatalf("err = %v，want 文件搜索超时的 EXECUTION_FAILED", err)
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("超时后应尽快返回，实际耗时 %v", elapsed)
+	}
+}
+
+func TestFileSearchExcludeDirsFallsBackToDefaults(t *testing.T) {
+	if got := fileSearchExcludeDirs(internalconfig.Config{}); !reflect.DeepEqual(got, internalconfig.DefaultFileSearchExcludeDirs()) {
+		t.Errorf("未配置时应使用内置默认值，实际 %v", got)
+	}
+	if got := fileSearchExcludeDirs(internalconfig.Config{FileSearchExcludeDirs: []string{"vendor"}}); !reflect.DeepEqual(got, []string{"vendor"}) {
+		t.Errorf("已配置时应使用配置值，实际 %v", got)
+	}
+}
+
+func TestSearchFilesGoExcludePatternsMatchRipgrepSemantics(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("需要 ripgrep 作为对照")
+	}
+	tempDir := t.TempDir()
+	for _, relPath := range []string{"src/generated/a.txt", "lib/generated/b.txt", "src/generated.txt", "src/keep.txt"} {
+		fullPath := filepath.Join(tempDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatalf("mkdir failed: %v", err)
+		}
+		if err := os.WriteFile(fullPath, []byte("searchfixtureparityhit"), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto"}
+	matchPaths := func(result map[string]any) []string {
+		paths := []string{}
+		for _, item := range result["matches"].([]map[string]any) {
+			paths = append(paths, stringValue(item["relative_path"]))
+		}
+		sort.Strings(paths)
+		return paths
+	}
+
+	testCases := []struct {
+		excludePatterns []string
+		want            []string
+	}{
+		{excludePatterns: nil, want: []string{"lib/generated/b.txt", "src/generated.txt", "src/generated/a.txt", "src/keep.txt"}},
+		{excludePatterns: []string{"src/generated"}, want: []string{"lib/generated/b.txt", "src/generated.txt", "src/keep.txt"}},
+		{excludePatterns: []string{"generated"}, want: []string{"src/generated.txt", "src/keep.txt"}},
+		{excludePatterns: []string{"src/generated/**"}, want: []string{"lib/generated/b.txt", "src/generated.txt", "src/keep.txt"}},
+	}
+	for _, tc := range testCases {
+		rgResult, err := runtimeClient.runRipgrepSearch(context.Background(), config, "searchfixtureparityhit", tempDir, map[string]any{}, tc.excludePatterns, false, 50, 0, "content")
+		if err != nil {
+			t.Fatalf("ripgrep search failed: %v", err)
+		}
+		goResult, err := runtimeClient.searchFilesGo(context.Background(), config, "searchfixtureparityhit", tempDir, 50, 0, false, false, nil, tc.excludePatterns, false, false, "content")
+		if err != nil {
+			t.Fatalf("go search failed: %v", err)
+		}
+		if got := matchPaths(rgResult); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("ripgrep 在 excludePatterns=%v 时命中 %v，want %v", tc.excludePatterns, got, tc.want)
+		}
+		if got := matchPaths(goResult); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("Go 实现在 excludePatterns=%v 时命中 %v，want %v", tc.excludePatterns, got, tc.want)
 		}
 	}
 }

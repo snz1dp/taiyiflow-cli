@@ -224,10 +224,35 @@ type Status struct {
 	Capabilities   []Capability `json:"capabilities,omitempty"`
 }
 
-type Manager struct{}
+// diagnoseCacheTTL 平台能力诊断结果的缓存时长。
+// macOS 诊断需要启动 osascript 子进程，每次构建工具列表都执行会带来固定开销。
+const diagnoseCacheTTL = 30 * time.Second
+
+// Manager 缓存平台能力诊断结果；缓存持有自己的 Capabilities 副本，
+// 调用方修改返回值不会污染缓存。
+type Manager struct {
+	mu           sync.Mutex
+	platformDiag func() Status
+	cached       Status
+	cachedAt     time.Time
+}
 
 func NewManager() *Manager {
 	return &Manager{}
+}
+
+// SetPlatformDiagnoseForTest 替换平台诊断函数并清空缓存，返回恢复函数；仅供测试使用。
+func (m *Manager) SetPlatformDiagnoseForTest(diagnose func() Status) (restore func()) {
+	m.mu.Lock()
+	previousDiagnose, previousCached, previousCachedAt := m.platformDiag, m.cached, m.cachedAt
+	m.platformDiag = diagnose
+	m.cached, m.cachedAt = Status{}, time.Time{}
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		m.platformDiag, m.cached, m.cachedAt = previousDiagnose, previousCached, previousCachedAt
+		m.mu.Unlock()
+	}
 }
 
 func (m *Manager) Diagnose(config internalconfig.ComputerConfig) Status {
@@ -235,16 +260,35 @@ func (m *Manager) Diagnose(config internalconfig.ComputerConfig) Status {
 	if !internalconfig.ComputerEnabled(config) {
 		return disabledStatus(runtime.GOOS)
 	}
-	switch runtime.GOOS {
-	case "darwin":
-		return diagnoseDarwin()
-	case "windows":
-		return diagnoseWindows()
-	case "linux":
-		return diagnoseLinux()
-	default:
-		return unsupportedStatus()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cached.Platform != "" && time.Since(m.cachedAt) < diagnoseCacheTTL {
+		return cloneStatus(m.cached)
 	}
+	diagnose := m.platformDiag
+	if diagnose == nil {
+		switch runtime.GOOS {
+		case "darwin":
+			diagnose = diagnoseDarwin
+		case "windows":
+			diagnose = diagnoseWindows
+		case "linux":
+			diagnose = diagnoseLinux
+		default:
+			diagnose = unsupportedStatus
+		}
+	}
+	status := diagnose()
+	m.cached = cloneStatus(status)
+	m.cachedAt = time.Now()
+	return status
+}
+
+func cloneStatus(status Status) Status {
+	capabilities := make([]Capability, len(status.Capabilities))
+	copy(capabilities, status.Capabilities)
+	status.Capabilities = capabilities
+	return status
 }
 
 func (m *Manager) Execute(ctx context.Context, config internalconfig.ComputerConfig, toolName string, arguments map[string]any) (map[string]any, error) {

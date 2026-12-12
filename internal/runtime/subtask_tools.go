@@ -763,14 +763,15 @@ func (r *ClientRuntime) buildSubtaskFeaturesPayload() map[string]any {
 
 // clientMCPServerNames 提取当前 runtime 已注册的 MCP server 名称列表。
 // 用于 features 快照，让跨客户端执行者知道发布端使用了哪些 MCP server。
+// 只需服务名称，不构建工具定义（那会触发桌面操作能力诊断）。
 func (r *ClientRuntime) clientMCPServerNames() []string {
-	servers := r.ClientMCPServers()
-	if len(servers) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(servers))
-	for name := range servers {
-		names = append(names, name)
+	names := []string{localToolServerName}
+	if r.mcpRegistry != nil {
+		for serverName := range r.mcpRegistry.ClientMCPServers() {
+			if serverName != localToolServerName {
+				names = append(names, serverName)
+			}
+		}
 	}
 	return names
 }

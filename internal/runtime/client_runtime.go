@@ -1229,6 +1229,26 @@ func (r *ClientRuntime) executeCommandWithSandboxRetry(
 	return result, startErr, waitErr, false
 }
 
+// waitCommandAfterOutputCopied 等输出复制结束后返回 command.Wait() 的结果。
+// Wait 会关闭 StdoutPipe/StderrPipe 的读端，必须在复制协程读完之后调用，
+// 否则负载高时尚未读完的输出会丢失（命令退出码为 0 但输出为空或不完整）。
+//
+// 等待有 5 秒上限：进程已退出但后台子进程（如 `&` 后台化）仍持有 pipe 写端时，
+// io.Copy 收不到 EOF。超时后照常 Wait，由其关闭读端结束复制。
+// 命令仍在运行时同样会在 5 秒后进入 Wait 并阻塞到命令退出，期间的输出照常被复制。
+func waitCommandAfterOutputCopied(command *exec.Cmd, copyGroup *sync.WaitGroup) error {
+	copyDone := make(chan struct{})
+	go func() {
+		copyGroup.Wait()
+		close(copyDone)
+	}()
+	select {
+	case <-copyDone:
+	case <-time.After(5 * time.Second):
+	}
+	return command.Wait()
+}
+
 // runSingleCommand executes a single *exec.Cmd and returns the result,
 // along with separate start and wait errors for sandbox retry detection.
 func (r *ClientRuntime) runSingleCommand(
@@ -1300,24 +1320,8 @@ func (r *ClientRuntime) runSingleCommand(
 		_, _ = io.Copy(stderrTarget, stderrPipe)
 	}()
 
-	waitErr := command.Wait()
+	waitErr := waitCommandAfterOutputCopied(command, &copyGroup)
 	releaseProcessTree(command)
-	// 有界等待：进程已退出但后台子进程（如 `&` 后台化）可能仍持有 stdout/stderr pipe 写端，
-	// 导致 io.Copy 无法收到 EOF，copyGroup.Wait() 永久阻塞。
-	// 设置 5 秒兜底超时，超时后使用已收集的输出继续处理。
-	done := make(chan struct{})
-	go func() {
-		copyGroup.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		// 正常完成
-	case <-time.After(5 * time.Second):
-		// 超时兜底：后台进程持有 pipe fd，使用已收集的输出
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
-	}
 
 	stdout := stdoutBuffer.String()
 	stderr := stderrBuffer.String()
