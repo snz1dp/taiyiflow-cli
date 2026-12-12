@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/net/html/charset"
@@ -35,6 +36,7 @@ import (
 const (
 	maxReadBytesDefault = 64 * 1024
 	maxReadBytesHard    = 256 * 1024
+	fileSearchTimeout   = 60 * time.Second
 )
 
 type toolError struct {
@@ -411,6 +413,10 @@ func (r *ClientRuntime) clientToolDefinitionsForMode(mode string) []map[string]a
 					"caseSensitive":   map[string]any{"type": "boolean"},
 					"isRegexp":        map[string]any{"type": "boolean", "description": "是否将 pattern 作为正则表达式搜索。默认 false，pattern 作为固定字符串处理，此时 | 等正则操作符会被当作普通字符匹配。当 pattern 包含 |、()、[] 等正则语法时必须设为 true。"},
 					"includeHidden":   map[string]any{"type": "boolean"},
+					"includeExcludedDirs": map[string]any{
+						"type":        "boolean",
+						"description": "是否搜索默认排除目录（node_modules、dist、.git 等，即 file_search_exclude_dirs）。默认 false。",
+					},
 					"outputMode":      map[string]any{"type": "string", "enum": []string{"content", "files_with_matches", "count"}},
 					"multiline":       map[string]any{"type": "boolean"},
 					"offset":          map[string]any{"type": "integer", "minimum": 0},
@@ -1352,6 +1358,7 @@ func (r *ClientRuntime) searchFilesLocal(ctx context.Context, config internalcon
 		offset = 0
 	}
 	includeHidden := argumentBool(arguments, "includeHidden", "include_hidden")
+	includeExcludedDirs := argumentBool(arguments, "includeExcludedDirs", "include_excluded_dirs")
 	includePatterns := normalizePatternList(argumentStringSlice(arguments, "includePatterns", "include_patterns"), strings.TrimSpace(stringValue(arguments["glob"])))
 	excludePatterns := normalizePatternList(argumentStringSlice(arguments, "excludePatterns", "exclude_patterns"))
 	isRegexp := argumentBool(arguments, "isRegexp", "is_regexp")
@@ -1362,17 +1369,20 @@ func (r *ClientRuntime) searchFilesLocal(ctx context.Context, config internalcon
 	}
 
 	// 优先尝试使用 ripgrep（自动尊重 .gitignore，性能更优）
-	if rgResult, rgErr := r.runRipgrepSearch(config, pattern, baseDir, arguments, maxResults, offset, outputMode); rgErr == nil {
+	if rgResult, rgErr := r.runRipgrepSearch(ctx, config, pattern, baseDir, arguments, excludePatterns, includeExcludedDirs, maxResults, offset, outputMode); rgErr == nil {
 		return rgResult, nil
+	} else if ctx.Err() != nil {
+		// 调用已取消或搜索超时，回退到更慢的 Go 实现没有意义
+		return nil, rgErr
 	}
 
 	// ripgrep 不可用，回退到 Go 实现（含 .gitignore 过滤）
-	return r.searchFilesGo(ctx, config, pattern, baseDir, maxResults, offset, includeHidden, includePatterns, excludePatterns, isRegexp, caseSensitive, outputMode)
+	return r.searchFilesGo(ctx, config, pattern, baseDir, maxResults, offset, includeHidden, includeExcludedDirs, includePatterns, excludePatterns, isRegexp, caseSensitive, outputMode)
 }
 
 // runRipgrepSearch 使用 ripgrep 执行搜索，返回结构化结果。
 // ripgrep 自动尊重 .gitignore 和隐藏文件过滤，性能远优于纯 Go 实现。
-func (r *ClientRuntime) runRipgrepSearch(config internalconfig.Config, pattern string, searchDir string, arguments map[string]any, maxResults int, offset int, outputMode string) (map[string]any, error) {
+func (r *ClientRuntime) runRipgrepSearch(ctx context.Context, config internalconfig.Config, pattern string, searchDir string, arguments map[string]any, excludePatterns []string, includeExcludedDirs bool, maxResults int, offset int, outputMode string) (map[string]any, error) {
 	rgPath, lookErr := exec.LookPath("rg")
 	if lookErr != nil {
 		return nil, fmt.Errorf("ripgrep not found: %w", lookErr)
@@ -1405,13 +1415,32 @@ func (r *ClientRuntime) runRipgrepSearch(config internalconfig.Config, pattern s
 			rgArgs = append(rgArgs, "-g", expanded)
 		}
 	}
-	rgArgs = append(rgArgs, "--", pattern, searchDir)
+	// 排除规则必须排在包含规则之后：ripgrep 以靠后的 glob 为准，否则被排除目录里的文件会因命中包含规则而重新纳入
+	for _, excludePattern := range excludePatterns {
+		rgArgs = append(rgArgs, "-g", "!"+excludePattern)
+	}
+	if !includeExcludedDirs {
+		for _, excludeDir := range fileSearchExcludeDirs(config) {
+			rgArgs = append(rgArgs, "-g", "!"+excludeDir)
+		}
+	}
+	rgArgs = append(rgArgs, "--", pattern, ".")
 
-	cmd := exec.CommandContext(context.Background(), rgPath, rgArgs...)
+	searchCtx, cancel := context.WithTimeout(ctx, fileSearchTimeout)
+	defer cancel()
+	// 以搜索目录为工作目录并搜索 "."，使 rg 输出相对于搜索目录的路径；工作目录不在进程 cwd 下时 rg 会输出绝对路径
+	cmd := exec.CommandContext(searchCtx, rgPath, rgArgs...)
+	cmd.Dir = searchDir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
+			return nil, newToolError("EXECUTION_FAILED", "文件搜索超过 %d 秒未完成，请缩小搜索范围（指定 path 或 glob）后重试", int(fileSearchTimeout/time.Second))
+		}
+		if searchCtx.Err() != nil {
+			return nil, searchCtx.Err()
+		}
 		// rg 返回非零退出码可能只是"无匹配"（exit code 1），不一定是错误
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
 			// 无匹配，返回空结果
@@ -1451,7 +1480,7 @@ func parseRipgrepJSON(rawJSON []byte, searchDir string, maxResults int, offset i
 		}
 		if msg.Type == "match" {
 			totalMatches++
-			relPath := msg.Data.Path.Text
+			relPath := filepath.ToSlash(filepath.Clean(msg.Data.Path.Text))
 			lineNum := msg.Data.LineNumber
 			text := strings.TrimRight(msg.Data.Lines.Text, "\r\n\t ")
 			fileCounts[relPath]++
@@ -1521,9 +1550,17 @@ func buildEmptySearchResult(searchDir string, engine string, outputMode string) 
 	}
 }
 
+// fileSearchExcludeDirs 返回文件搜索生效的排除目录，未配置时使用内置默认值。
+func fileSearchExcludeDirs(config internalconfig.Config) []string {
+	if len(config.FileSearchExcludeDirs) > 0 {
+		return config.FileSearchExcludeDirs
+	}
+	return internalconfig.DefaultFileSearchExcludeDirs()
+}
+
 // searchFilesGo 是 ripgrep 不可用时的 Go 回退实现。
 // 在原有硬编码排除目录 + 隐藏路径过滤的基础上，增加了 .gitignore 解析与匹配。
-func (r *ClientRuntime) searchFilesGo(_ context.Context, config internalconfig.Config, pattern string, baseDir string, maxResults int, offset int, includeHidden bool, includePatterns []string, excludePatterns []string, isRegexp bool, caseSensitive bool, outputMode string) (map[string]any, error) {
+func (r *ClientRuntime) searchFilesGo(_ context.Context, config internalconfig.Config, pattern string, baseDir string, maxResults int, offset int, includeHidden bool, includeExcludedDirs bool, includePatterns []string, excludePatterns []string, isRegexp bool, caseSensitive bool, outputMode string) (map[string]any, error) {
 	matcher, err := buildSearchMatcher(pattern, isRegexp, caseSensitive)
 	if err != nil {
 		return nil, newToolError("PARAM_ERROR", "%v", err)
@@ -1533,9 +1570,9 @@ func (r *ClientRuntime) searchFilesGo(_ context.Context, config internalconfig.C
 	results := []map[string]any{}
 	fileCounts := map[string]int{}
 	stopSearch := errors.New("search_limit_reached")
-	excludeDirs := config.FileSearchExcludeDirs
-	if len(excludeDirs) == 0 {
-		excludeDirs = internalconfig.DefaultFileSearchExcludeDirs()
+	excludeDirs := []string(nil)
+	if !includeExcludedDirs {
+		excludeDirs = fileSearchExcludeDirs(config)
 	}
 
 	// 加载根目录 .gitignore

@@ -29,7 +29,7 @@ sequenceDiagram
 | `write_file` | 写入文本文件，支持 create / overwrite / append 与原子写入 |
 | `file_edit` | 基于 old_string / new_string 的细粒度编辑，自动适配换行符，冲突时返回重试指引 |
 | `glob_files` | 按 glob 模式枚举文件或目录 |
-| `search_files` | 在工作目录内搜索文本，支持正则、glob 过滤、包含/排除模式与分页 |
+| `search_files` | 在工作目录内搜索文本，支持正则、glob 过滤、包含/排除模式与分页；默认跳过依赖、构建产物等目录（`file_search_exclude_dirs`），传 `includeExcludedDirs: true` 可搜索这些目录；单次搜索最长 60 秒，超时后需缩小 `path` 或 `glob` 范围重试 |
 | `lsp_query` | 语言服务查询（代码符号等） |
 
 ### 命令与后台任务

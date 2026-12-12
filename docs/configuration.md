@@ -96,7 +96,7 @@ taiyiflow-cli config unset sandbox_roots     # 清空（恢复默认）
 
 `doc_unstructured_exts` 内置默认覆盖常见音视频与办公文档：`mp3, wav, ogg, flac, aif, m4a, aac, mp4, webm, avi, mov, flv, wmv, rmvb, mkv, pdf, doc, docx, xls, xlsx, ppt, pptx`。
 
-`file_search_exclude_dirs` 内置默认覆盖版本控制、依赖、构建产物、IDE、缓存等目录（`.git`、`node_modules`、`vendor`、`dist`、`build`、`target`、`__pycache__`、`.snz1dp` 等）。
+`file_search_exclude_dirs` 内置默认覆盖版本控制、依赖、构建产物、IDE、缓存等目录（`.git`、`node_modules`、`vendor`、`dist`、`build`、`target`、`__pycache__`、`.snz1dp` 等）。该列表对 `search_files` 的 ripgrep 与 Go 回退两种实现均生效，与项目的 `.gitignore` 叠加；需要搜索这些目录时在调用中传 `includeExcludedDirs: true`。
 
 ## 浏览器自动化
 

@@ -10,10 +10,14 @@ import (
 	"image/png"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/computerbridge"
 	internalconfig "snz1.cn/gitrepo/dp/ai/taiyi/taiyiflow-cli/internal/config"
@@ -2728,5 +2732,107 @@ func TestMatchGlobBraceWithSegments(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("matchGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestSearchFilesRipgrepExcludesDefaultDirs(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
+	tempDir := t.TempDir()
+	searchFixture := map[string]string{
+		"node_modules/pkg/dep.js":   "searchfixturedirecthit",
+		"src/main.js":               "searchfixturedirecthit",
+		"src/generated/ignored.txt": "searchfixtureexcludehit",
+	}
+	for relPath, content := range searchFixture {
+		fullPath := filepath.Join(tempDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatalf("mkdir failed: %v", err)
+		}
+		if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+	runtimeClient := NewClientRuntime(strings.NewReader("y\n"), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto"}
+
+	search := func(arguments map[string]any) map[string]any {
+		t.Helper()
+		result, err := runtimeClient.searchFilesLocal(context.Background(), config, arguments)
+		if err != nil {
+			t.Fatalf("search_files failed: %v", err)
+		}
+		if got := stringValue(result["engine"]); got != "ripgrep" {
+			t.Fatalf("engine = %q, want ripgrep", got)
+		}
+		return result
+	}
+	matchPaths := func(result map[string]any) []string {
+		paths := []string{}
+		for _, item := range result["matches"].([]map[string]any) {
+			paths = append(paths, stringValue(item["relative_path"]))
+		}
+		sort.Strings(paths)
+		return paths
+	}
+
+	if got := matchPaths(search(map[string]any{"pattern": "searchfixturedirecthit"})); !reflect.DeepEqual(got, []string{"src/main.js"}) {
+		t.Errorf("默认应排除 node_modules，实际命中 %v", got)
+	}
+	if got := matchPaths(search(map[string]any{"pattern": "searchfixturedirecthit", "includeExcludedDirs": true})); !reflect.DeepEqual(got, []string{"node_modules/pkg/dep.js", "src/main.js"}) {
+		t.Errorf("includeExcludedDirs=true 应搜索 node_modules，实际命中 %v", got)
+	}
+	if got := matchPaths(search(map[string]any{"pattern": "searchfixtureexcludehit", "excludePatterns": []any{"src/generated"}})); len(got) != 0 {
+		t.Errorf("excludePatterns 应传给 ripgrep，实际命中 %v", got)
+	}
+}
+
+func TestSearchFilesRipgrepTimeoutDoesNotFallBackToGo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 shell 脚本形式的假 rg")
+	}
+	tempDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+	script := "#!/bin/sh\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(filepath.Join(fakeBinDir, "rg"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake rg failed: %v", err)
+	}
+	t.Setenv("PATH", fakeBinDir)
+	// 在默认排除目录内放置命中内容：若超时后错误地回退到 Go 实现，这里会被搜到
+	excludedPath := filepath.Join(tempDir, "node_modules", "dep.txt")
+	if err := os.MkdirAll(filepath.Dir(excludedPath), 0o755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	if err := os.WriteFile(excludedPath, []byte("searchfixturetimeouthit"), 0o644); err != nil {
+		t.Fatalf("write file failed: %v", err)
+	}
+
+	runtimeClient := NewClientRuntime(strings.NewReader("y\n"), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto"}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	result, err := runtimeClient.searchFilesLocal(ctx, config, map[string]any{"pattern": "searchfixturetimeouthit"})
+	elapsed := time.Since(started)
+
+	if result != nil {
+		t.Fatalf("超时后不应返回结果，实际 %+v", result)
+	}
+	var toolErr toolError
+	if !errors.As(err, &toolErr) || toolErr.Code != "EXECUTION_FAILED" || !strings.Contains(toolErr.Message, "文件搜索超过") {
+		t.Fatalf("err = %v，want 文件搜索超时的 EXECUTION_FAILED", err)
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("超时后应尽快返回，实际耗时 %v", elapsed)
+	}
+}
+
+func TestFileSearchExcludeDirsFallsBackToDefaults(t *testing.T) {
+	if got := fileSearchExcludeDirs(internalconfig.Config{}); !reflect.DeepEqual(got, internalconfig.DefaultFileSearchExcludeDirs()) {
+		t.Errorf("未配置时应使用内置默认值，实际 %v", got)
+	}
+	if got := fileSearchExcludeDirs(internalconfig.Config{FileSearchExcludeDirs: []string{"vendor"}}); !reflect.DeepEqual(got, []string{"vendor"}) {
+		t.Errorf("已配置时应使用配置值，实际 %v", got)
 	}
 }
