@@ -1727,11 +1727,25 @@ func matchesPatterns(path string, includes []string, excludes []string) bool {
 		}
 	}
 	for _, pattern := range excludes {
-		if matchGlob(pattern, normalized) {
+		if matchGlobPathOrAncestor(pattern, normalized) {
 			return false
 		}
 	}
 	return true
+}
+
+// matchGlobPathOrAncestor 判断路径本身或其任一上级目录是否命中模式，
+// 使目录名形式的排除模式（如 src/generated）与 ripgrep 的语义一致：排除整个目录。
+func matchGlobPathOrAncestor(pattern string, path string) bool {
+	if matchGlob(pattern, path) {
+		return true
+	}
+	for index := strings.LastIndex(path, "/"); index > 0; index = strings.LastIndex(path[:index], "/") {
+		if matchGlob(pattern, path[:index]) {
+			return true
+		}
+	}
+	return false
 }
 
 func expandGlobPatterns(config internalconfig.Config, pattern string) []string {

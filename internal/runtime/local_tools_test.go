@@ -2836,3 +2836,55 @@ func TestFileSearchExcludeDirsFallsBackToDefaults(t *testing.T) {
 		t.Errorf("已配置时应使用配置值，实际 %v", got)
 	}
 }
+
+func TestSearchFilesGoExcludePatternsMatchRipgrepSemantics(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("需要 ripgrep 作为对照")
+	}
+	tempDir := t.TempDir()
+	for _, relPath := range []string{"src/generated/a.txt", "lib/generated/b.txt", "src/generated.txt", "src/keep.txt"} {
+		fullPath := filepath.Join(tempDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatalf("mkdir failed: %v", err)
+		}
+		if err := os.WriteFile(fullPath, []byte("searchfixtureparityhit"), 0o644); err != nil {
+			t.Fatalf("write file failed: %v", err)
+		}
+	}
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	config := internalconfig.Config{Workdir: tempDir, ApprovalMode: "auto"}
+	matchPaths := func(result map[string]any) []string {
+		paths := []string{}
+		for _, item := range result["matches"].([]map[string]any) {
+			paths = append(paths, stringValue(item["relative_path"]))
+		}
+		sort.Strings(paths)
+		return paths
+	}
+
+	testCases := []struct {
+		excludePatterns []string
+		want            []string
+	}{
+		{excludePatterns: nil, want: []string{"lib/generated/b.txt", "src/generated.txt", "src/generated/a.txt", "src/keep.txt"}},
+		{excludePatterns: []string{"src/generated"}, want: []string{"lib/generated/b.txt", "src/generated.txt", "src/keep.txt"}},
+		{excludePatterns: []string{"generated"}, want: []string{"src/generated.txt", "src/keep.txt"}},
+		{excludePatterns: []string{"src/generated/**"}, want: []string{"lib/generated/b.txt", "src/generated.txt", "src/keep.txt"}},
+	}
+	for _, tc := range testCases {
+		rgResult, err := runtimeClient.runRipgrepSearch(context.Background(), config, "searchfixtureparityhit", tempDir, map[string]any{}, tc.excludePatterns, false, 50, 0, "content")
+		if err != nil {
+			t.Fatalf("ripgrep search failed: %v", err)
+		}
+		goResult, err := runtimeClient.searchFilesGo(context.Background(), config, "searchfixtureparityhit", tempDir, 50, 0, false, false, nil, tc.excludePatterns, false, false, "content")
+		if err != nil {
+			t.Fatalf("go search failed: %v", err)
+		}
+		if got := matchPaths(rgResult); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("ripgrep 在 excludePatterns=%v 时命中 %v，want %v", tc.excludePatterns, got, tc.want)
+		}
+		if got := matchPaths(goResult); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("Go 实现在 excludePatterns=%v 时命中 %v，want %v", tc.excludePatterns, got, tc.want)
+		}
+	}
+}
