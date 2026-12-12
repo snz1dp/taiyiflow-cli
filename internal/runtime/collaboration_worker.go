@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -258,11 +259,16 @@ func (w *collaborationWorker) runConnection(ctx context.Context) error {
 		headers.Set("Authorization", "Bearer "+token)
 	}
 	dialer := ws.Dialer{Header: ws.HandshakeHeaderHTTP(headers)}
-	conn, _, _, err := dialer.Dial(ctx, wsURL)
+	conn, br, _, err := dialer.Dial(ctx, wsURL)
 	if err != nil {
 		return fmt.Errorf("连接协同长连接失败: %w", err)
 	}
 	defer conn.Close()
+	// 服务端若紧跟握手就发来消息，这些字节已被拨号器读入 br；直接读 conn 会丢掉首帧（表现为 EOF 或残缺帧）。
+	var source io.ReadWriter = conn
+	if br != nil {
+		source = bufferedConn{Reader: br, Writer: conn}
+	}
 	stopInterruptRead := interruptCollaborationWorkerConnectionOnCancel(ctx, conn)
 	defer stopInterruptRead()
 	w.logf("协同客户端已连接: 客户端标识=%s 设备标识=%s", strings.TrimSpace(config.ClientID), strings.TrimSpace(config.DeviceID))
@@ -275,7 +281,7 @@ func (w *collaborationWorker) runConnection(ctx context.Context) error {
 	}()
 
 	for {
-		payload, opCode, readErr := wsutil.ReadServerData(conn)
+		payload, opCode, readErr := wsutil.ReadServerData(source)
 		if readErr != nil {
 			return readErr
 		}
@@ -292,6 +298,13 @@ func (w *collaborationWorker) runConnection(ctx context.Context) error {
 			go w.pingLoop(pingCtx, conn)
 		}
 	}
+}
+
+// bufferedConn 让读操作经过拨号器返回的缓冲读取器（其中可能已含握手后紧跟的首帧），
+// 写操作（如回复 pong）仍走底层连接。
+type bufferedConn struct {
+	io.Reader
+	io.Writer
 }
 
 func interruptCollaborationWorkerConnectionOnCancel(ctx context.Context, conn net.Conn) func() {

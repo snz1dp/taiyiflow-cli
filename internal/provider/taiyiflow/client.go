@@ -1624,7 +1624,7 @@ func (c *Client) streamViaWebSocket(ctx context.Context, request provider.Stream
 	dialer := ws.Dialer{Header: ws.HandshakeHeaderHTTP(headers)}
 	dialCtx, dialCancel := context.WithTimeout(ctx, defaultWebSocketDialTimeout)
 	defer dialCancel()
-	conn, _, _, err := dialer.Dial(dialCtx, wsURL)
+	conn, br, _, err := dialer.Dial(dialCtx, wsURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("建立 WebSocket 流式连接失败: %w", err)
 	}
@@ -1640,7 +1640,7 @@ func (c *Client) streamViaWebSocket(ctx context.Context, request provider.Stream
 		defer conn.Close()
 		stopInterrupt := interruptStreamWebSocketOnCancel(ctx, conn)
 		defer stopInterrupt()
-		readWebSocketStream(ctx, conn, c.streamIdleTimeout, stream)
+		readWebSocketStream(ctx, conn, br, c.streamIdleTimeout, stream)
 	}()
 
 	return stream, &provider.StreamSession{SessionID: sessionID}, nil
@@ -1671,7 +1671,12 @@ func (c *Client) streamWebSocketURL(flowID string, sessionID string) (string, er
 
 // readWebSocketStream 循环读取服务端推送的 WebSocket 消息并转发为统一的流式事件。
 // 服务端发送 Close 帧（正常结束）时静默退出；空闲超时时输出与 SSE 一致的错误事件。
-func readWebSocketStream(ctx context.Context, conn net.Conn, idleTimeout time.Duration, output chan<- provider.StreamEvent) {
+func readWebSocketStream(ctx context.Context, conn net.Conn, buffered *bufio.Reader, idleTimeout time.Duration, output chan<- provider.StreamEvent) {
+	// 服务端若紧跟握手就发来消息，这些字节已被拨号器读入 buffered；直接读 conn 会丢掉首帧。
+	var source io.ReadWriter = conn
+	if buffered != nil {
+		source = bufferedConn{Reader: buffered, Writer: conn}
+	}
 	for {
 		if idleTimeout > 0 {
 			if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
@@ -1685,7 +1690,7 @@ func readWebSocketStream(ctx context.Context, conn net.Conn, idleTimeout time.Du
 				return
 			}
 		}
-		payload, _, err := wsutil.ReadServerData(conn)
+		payload, _, err := wsutil.ReadServerData(source)
 		if err != nil {
 			// 服务端发送 Close 帧表示流式输出正常完成。
 			var closedError wsutil.ClosedError
@@ -1765,6 +1770,13 @@ func parseWebSocketStreamMessage(payload []byte) (provider.StreamEvent, bool) {
 		Raw:  raw,
 	}
 	return event, true
+}
+
+// bufferedConn 让读操作经过拨号器返回的缓冲读取器（其中可能已含握手后紧跟的首帧），
+// 写操作（如回复 pong）仍走底层连接。
+type bufferedConn struct {
+	io.Reader
+	io.Writer
 }
 
 // interruptStreamWebSocketOnCancel 在上下文取消时关闭连接，中断阻塞中的读取。
