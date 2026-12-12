@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1731,6 +1733,42 @@ func TestPermissionRuleAskAndAllowShellExec(t *testing.T) {
 	}
 	if !strings.Contains(stringValue(result["stdout"]), "allowed") {
 		t.Fatalf("unexpected allow rule stdout: %#v", result)
+	}
+}
+
+// 并发执行时输出偶发丢失的回归测试：进程退出后若先 Wait 再读管道，管道读端会被 Wait 关闭，剩余输出丢失。
+func TestShellCommandConcurrentExecutionKeepsStdout(t *testing.T) {
+	config := internalconfig.Config{Workdir: t.TempDir(), ApprovalMode: "auto"}
+	const workers = 8
+	const rounds = 15
+	var mutex sync.Mutex
+	lost := []string{}
+	var waitGroup sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		waitGroup.Add(1)
+		go func(worker int) {
+			defer waitGroup.Done()
+			runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+			for round := 0; round < rounds; round++ {
+				marker := fmt.Sprintf("marker-%d-%d", worker, round)
+				result, err := runtimeClient.ExecuteShellCommand(context.Background(), config, "echo "+marker)
+				if err != nil {
+					mutex.Lock()
+					lost = append(lost, fmt.Sprintf("err=%v", err))
+					mutex.Unlock()
+					continue
+				}
+				if !strings.Contains(stringValue(result["stdout"]), marker) {
+					mutex.Lock()
+					lost = append(lost, fmt.Sprintf("stdout=%q exit_code=%v", stringValue(result["stdout"]), result["exit_code"]))
+					mutex.Unlock()
+				}
+			}
+		}(worker)
+	}
+	waitGroup.Wait()
+	if len(lost) > 0 {
+		t.Fatalf("%d/%d 次命令未拿到完整输出，样例: %v", len(lost), workers*rounds, lost[:min(len(lost), 3)])
 	}
 }
 

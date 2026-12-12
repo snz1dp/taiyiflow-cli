@@ -1300,11 +1300,11 @@ func (r *ClientRuntime) runSingleCommand(
 		_, _ = io.Copy(stderrTarget, stderrPipe)
 	}()
 
-	waitErr := command.Wait()
-	releaseProcessTree(command)
+	// 必须等输出复制结束后再 Wait：Wait 在进程退出时会关闭 pipe 读端，
+	// 此时复制协程若尚未读完，管道里剩余的输出会丢失（stdout 变为空或不完整）。
 	// 有界等待：进程已退出但后台子进程（如 `&` 后台化）可能仍持有 stdout/stderr pipe 写端，
 	// 导致 io.Copy 无法收到 EOF，copyGroup.Wait() 永久阻塞。
-	// 设置 5 秒兜底超时，超时后使用已收集的输出继续处理。
+	// 设置 5 秒兜底超时，超时后直接 Wait（由其关闭 pipe 结束复制），使用已收集的输出继续处理。
 	done := make(chan struct{})
 	go func() {
 		copyGroup.Wait()
@@ -1315,9 +1315,10 @@ func (r *ClientRuntime) runSingleCommand(
 		// 正常完成
 	case <-time.After(5 * time.Second):
 		// 超时兜底：后台进程持有 pipe fd，使用已收集的输出
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
 	}
+
+	waitErr := command.Wait()
+	releaseProcessTree(command)
 
 	stdout := stdoutBuffer.String()
 	stderr := stderrBuffer.String()
