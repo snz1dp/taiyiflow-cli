@@ -2730,10 +2730,10 @@ func TestGuardStructureAnalysisSkipsHeredocAndComments(t *testing.T) {
 
 func TestGuardNestedScriptDepthExhaustionDenied(t *testing.T) {
 	cfg := internalconfig.Config{ApprovalMode: "auto"}
-	command := "ls"
-	for index := 0; index < maxNestedScriptDepth+2; index++ {
-		command = "bash -c '" + strings.ReplaceAll(command, "'", "'\\''") + "'"
-	}
+	// 用 eval 逐层包裹构造超深嵌套脚本：eval 与 bash -c 同样走 visitScript 递归并受
+	// maxNestedScriptDepth 限制，但拼接只需追加前缀，避免 bash -c 逐层单引号转义导致的
+	// 字符串指数增长（原构造约 15s，现降至毫秒级）。
+	command := strings.Repeat("eval ", maxNestedScriptDepth+2) + "ls"
 	if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: command}, cfg); err == nil ||
 		!strings.Contains(err.Error(), "无法完整") {
 		t.Errorf("expected overly nested script to be rejected as unanalyzable, got %v", err)

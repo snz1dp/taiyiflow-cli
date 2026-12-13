@@ -1394,6 +1394,7 @@ func guardLoaderEnvAssignments(analysis commandAnalysis) error {
 	if len(matched) == 0 {
 		return nil
 	}
+	sort.Strings(matched)
 	return newToolError("PERMISSION_DENIED", "检测到注入加载器类环境变量（%s），可在命令之外加载任意代码，请切换为每次确认后再执行", strings.Join(matched, ", "))
 }
 
@@ -1402,6 +1403,9 @@ func guardLoaderEnvAssignments(analysis commandAnalysis) error {
 func guardLoaderEnvOverrides(payload commandArguments) error {
 	var matched []string
 	for key := range payload.EnvOverrides {
+		// InjectedEnvKeys 是技能声明从宿主环境注入的变量名，按原始大小写精确匹配。
+		// 这里刻意不做大小写归一：宿主注入的变量取值可信，但调用方显式传入的同名变量
+		// 即使大小写不同也不属于注入来源，必须走后续 isLoaderEnvKey 拦截，避免借大小写差异绕过守卫。
 		if containsString(payload.InjectedEnvKeys, key) {
 			continue
 		}
