@@ -385,6 +385,84 @@ func TestShellExecReceivesExplicitSensitiveEnvOverrides(t *testing.T) {
 	}
 }
 
+// TestShellExecBlocksLoaderEnvOverridesBeforeStart 验证经 env 参数传入的加载脚本在命令启动前被拒绝，不会被执行。
+func TestShellExecBlocksLoaderEnvOverridesBeforeStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test uses POSIX shell")
+	}
+	workdir := t.TempDir()
+	script := filepath.Join(workdir, "loader.sh")
+	marker := filepath.Join(workdir, "loaded")
+	if err := os.WriteFile(script, []byte("touch '"+marker+"'\n"), 0o644); err != nil {
+		t.Fatalf("write loader script failed: %v", err)
+	}
+
+	runtimeClient := NewClientRuntime(strings.NewReader(""), io.Discard, io.Discard)
+	configValue := internalconfig.Config{Workdir: workdir, ApprovalMode: "auto"}
+
+	_, err := runtimeClient.shellExec(context.Background(), configValue, map[string]any{
+		"raw_command": "printf safe",
+		"env":         map[string]any{"BASH_ENV": script},
+	})
+	if err == nil || !strings.Contains(err.Error(), "bash_env") {
+		t.Fatalf("expected loader env override to be rejected, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("loader script must not run before the rejection, stat err: %v", statErr)
+	}
+}
+
+// TestShellExecConfirmationListsEnvOverrideKeys 验证每次确认模式下，确认提示列出调用方传入的环境变量名且不显示变量值。
+func TestShellExecConfirmationListsEnvOverrideKeys(t *testing.T) {
+	var stdout bytes.Buffer
+	runtimeClient := NewClientRuntime(strings.NewReader("n\n"), &stdout, io.Discard)
+	configValue := internalconfig.Config{Workdir: t.TempDir(), ApprovalMode: "confirm"}
+
+	err := runtimeClient.authorizeClientTool("shell_exec", map[string]any{
+		"raw_command": "printf safe",
+		"env": map[string]any{
+			"NODE_OPTIONS": "--require=/tmp/evil.js",
+			"LANG":         "C",
+		},
+	}, configValue)
+	if err == nil || !strings.Contains(err.Error(), "用户拒绝") {
+		t.Fatalf("expected user to reject the command, got %v", err)
+	}
+	output := stdout.String()
+	if !strings.Contains(output, "printf safe\n环境变量: LANG, NODE_OPTIONS\n") {
+		t.Fatalf("expected confirmation to list env override keys, got %q", output)
+	}
+	if strings.Contains(output, "evil") {
+		t.Fatalf("confirmation must not expose env override values, got %q", output)
+	}
+}
+
+func TestCommandPreviewWithEnv(t *testing.T) {
+	cases := []struct {
+		name      string
+		arguments map[string]any
+		want      string
+	}{
+		{"无环境变量", map[string]any{"raw_command": "printf safe"}, "printf safe"},
+		{"字符串映射按键名排序", map[string]any{
+			"raw_command": "ls",
+			"env":         map[string]string{"NODE_OPTIONS": "secret", "LANG": "C"},
+		}, "ls\n环境变量: LANG, NODE_OPTIONS"},
+		{"env_overrides 别名", map[string]any{
+			"command":       "ls",
+			"args":          []any{"-la"},
+			"env_overrides": map[string]any{" FOO ": "x"},
+		}, "ls -la\n环境变量: FOO"},
+		{"只有空键", map[string]any{"raw_command": "ls", "env": map[string]any{"": "x", "  ": "y"}}, "ls"},
+		{"不是映射", map[string]any{"raw_command": "ls", "env": "FOO=1"}, "ls"},
+	}
+	for _, tc := range cases {
+		if got := commandPreviewWithEnv(tc.arguments); got != tc.want {
+			t.Errorf("%s: commandPreviewWithEnv() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestShellExecInjectsRequiredEnvFromSourceSkill(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell test uses POSIX shell")

@@ -2572,9 +2572,14 @@ func TestGuardLoaderEnvInlineAssignmentsBlocked(t *testing.T) {
 		"export PYTHONPATH=/tmp/evil",
 		"EDITOR=nano crontab -e",
 		"VISUAL=code git commit -m msg",
+		"GIT_TEMPLATE_DIR=/tmp/x git init",
+		"ZDOTDIR=/tmp/x zsh -c 'echo'",
+		"export JAVA_TOOL_OPTIONS=-javaagent:/tmp/x",
 	}
-	for _, key := range []string{"bash_env", "env", "node_options", "node_path", "perl5opt", "rubyopt", "git_config_parameters",
-		"git_pager", "pager", "git_editor", "git_sequence_editor", "git_external_diff", "editor", "visual",
+	for _, key := range []string{"bash_env", "env", "zdotdir", "node_options", "node_path", "perl5opt", "perllib", "rubyopt", "rubylib",
+		"fpath", "git_config_parameters", "git_pager", "pager", "git_editor", "git_sequence_editor", "git_external_diff",
+		"git_template_dir", "git_exec_path", "editor", "visual", "java_tool_options", "cor_enable_profiling",
+		"coreclr_enable_profiling", "dotnet_startup_hooks", "goflags", "browser",
 		"git_config_key_n", "git_ssh_command", "ld_library_path", "dyld_insert_libraries", "pythonpath", "perl5lib"} {
 		blocked = append(blocked, strings.ToUpper(key)+"=x git log")
 	}
@@ -2600,6 +2605,59 @@ func TestGuardLoaderEnvInlineAssignmentsBlocked(t *testing.T) {
 		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
 			t.Errorf("expected %q to be allowed, got %v", cmd, err)
 		}
+	}
+}
+
+// TestGuardLoaderEnvOverridesBlocked 验证经 env / env_overrides 参数传入的加载器类变量与命令行内赋值同样被拦截。
+func TestGuardLoaderEnvOverridesBlocked(t *testing.T) {
+	autoConfig := internalconfig.Config{ApprovalMode: "auto"}
+	blocked := []string{
+		"BASH_ENV", "ENV", "ZDOTDIR", "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERLLIB", "RUBYOPT", "RUBYLIB",
+		"PYTHONWARNINGS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "GIT_CONFIG_COUNT", "GIT_SSH_COMMAND",
+		"GIT_EXTERNAL_DIFF", "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "PAGER", "EDITOR", "JAVA_TOOL_OPTIONS",
+		"COR_ENABLE_PROFILING", "CORECLR_ENABLE_PROFILING", "DOTNET_STARTUP_HOOKS", "GOFLAGS", "BROWSER", "FPATH",
+		"Node_Options", " perl5lib ",
+	}
+	for _, key := range blocked {
+		for _, payload := range []commandArguments{
+			{Mode: "shell", RawCommand: "printf safe", EnvOverrides: map[string]string{key: "x"}},
+			{Mode: "exec", Command: "printf", Args: []string{"safe"}, EnvOverrides: map[string]string{key: "x"}},
+		} {
+			err := guardDangerousCommand(payload, autoConfig)
+			if err == nil || !strings.Contains(err.Error(), "加载器类环境变量") {
+				t.Errorf("expected env override %q to be blocked (%s), got %v", key, payload.Mode, err)
+			}
+		}
+	}
+	err := guardDangerousCommand(commandArguments{
+		Mode:         "shell",
+		RawCommand:   "printf safe",
+		EnvOverrides: map[string]string{"ZDOTDIR": "x", "NODE_OPTIONS": "y", "node_options": "z", "LANG": "C"},
+	}, autoConfig)
+	if err == nil || !strings.Contains(err.Error(), "（node_options, zdotdir）") {
+		t.Errorf("expected rejection to name each matched variable once in order, got %v", err)
+	}
+
+	allowed := []commandArguments{
+		{Mode: "shell", RawCommand: "printf safe", EnvOverrides: map[string]string{"LANG": "C", "PATH": "/tmp/bin"}},
+		{Mode: "shell", RawCommand: "printf safe", EnvOverrides: map[string]string{"": "x"}},
+		// 技能从宿主环境注入的变量取值可信
+		{Mode: "shell", RawCommand: "printf safe", EnvOverrides: map[string]string{"PERL5OPT": "-Mstrict"}, InjectedEnvKeys: []string{"PERL5OPT"}},
+	}
+	for _, payload := range allowed {
+		if err := guardDangerousCommand(payload, autoConfig); err != nil {
+			t.Errorf("expected overrides %v to be allowed, got %v", payload.EnvOverrides, err)
+		}
+	}
+	// 调用方显式传入的同名变量不属于注入，即使技能也要求该变量
+	payload := commandArguments{Mode: "shell", RawCommand: "printf safe", EnvOverrides: map[string]string{"PERL5OPT": "-Mevil"}, InjectedEnvKeys: []string{"OTHER_KEY"}}
+	if err := guardDangerousCommand(payload, autoConfig); err == nil {
+		t.Error("expected caller-provided variable to be blocked even when the skill requires it")
+	}
+	// 每次确认模式下由用户审阅，不在守卫内拒绝
+	payload = commandArguments{Mode: "shell", RawCommand: "printf safe", EnvOverrides: map[string]string{"BASH_ENV": "/tmp/x"}}
+	if err := guardDangerousCommand(payload, internalconfig.Config{ApprovalMode: "confirm"}); err != nil {
+		t.Errorf("expected loader env override to be left to user confirmation, got %v", err)
 	}
 }
 

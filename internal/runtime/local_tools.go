@@ -878,7 +878,7 @@ func previewClientTool(toolName string, arguments map[string]any) string {
 	case "file_edit":
 		return fmt.Sprintf("file_edit %s", path)
 	case "shell_exec":
-		return fmt.Sprintf("shell_exec %s", fallbackString(commandPreview(arguments), "<missing>"))
+		return fmt.Sprintf("shell_exec %s", fallbackString(commandPreviewWithEnv(arguments), "<missing>"))
 	case "task_output":
 		return fmt.Sprintf("task_output %s", fallbackString(stringValue(arguments["task_id"]), "<missing>"))
 	case "task_stop":

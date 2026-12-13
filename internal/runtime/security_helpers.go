@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -1358,9 +1359,12 @@ func gitConfigWriteMessage(args []string) string {
 
 // loaderEnvKeys 是会让子进程在 argv 之外加载并执行代码的环境变量（小写）。
 var loaderEnvKeys = map[string]bool{
-	"bash_env": true, "env": true, "node_options": true, "node_path": true, "perl5opt": true, "rubyopt": true,
+	"bash_env": true, "env": true, "zdotdir": true, "node_options": true, "node_path": true,
+	"perl5opt": true, "perllib": true, "rubyopt": true, "rubylib": true, "fpath": true,
 	"git_config_parameters": true, "git_pager": true, "pager": true, "git_editor": true, "git_sequence_editor": true,
-	"git_external_diff": true, "editor": true, "visual": true,
+	"git_external_diff": true, "git_template_dir": true, "git_exec_path": true, "editor": true, "visual": true,
+	"java_tool_options": true, "cor_enable_profiling": true, "coreclr_enable_profiling": true,
+	"dotnet_startup_hooks": true, "goflags": true, "browser": true,
 }
 
 // loaderEnvPrefixes 是同类的变量名前缀（git 配置注入三件套、git ssh、动态链接器、脚本语言加载路径）。
@@ -1390,6 +1394,25 @@ func guardLoaderEnvAssignments(analysis commandAnalysis) error {
 	if len(matched) == 0 {
 		return nil
 	}
+	return newToolError("PERMISSION_DENIED", "检测到注入加载器类环境变量（%s），可在命令之外加载任意代码，请切换为每次确认后再执行", strings.Join(matched, ", "))
+}
+
+// guardLoaderEnvOverrides 拦截经 env / env_overrides 参数传入的加载器类变量：
+// 它们不出现在命令文本里，命令分析看不到。技能从宿主环境注入的变量取值可信，不在此列。
+func guardLoaderEnvOverrides(payload commandArguments) error {
+	var matched []string
+	for key := range payload.EnvOverrides {
+		if containsString(payload.InjectedEnvKeys, key) {
+			continue
+		}
+		if lower := strings.ToLower(strings.TrimSpace(key)); isLoaderEnvKey(lower) && !containsString(matched, lower) {
+			matched = append(matched, lower)
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	sort.Strings(matched)
 	return newToolError("PERMISSION_DENIED", "检测到注入加载器类环境变量（%s），可在命令之外加载任意代码，请切换为每次确认后再执行", strings.Join(matched, ", "))
 }
 
@@ -1487,6 +1510,9 @@ func guardDangerousCommand(payload commandArguments, config internalconfig.Confi
 		}
 		// 加载器类环境变量守卫：命令行内 VAR=value 赋值不在命令位，按变量名清单拒绝。
 		if err := guardLoaderEnvAssignments(analysis); err != nil {
+			return err
+		}
+		if err := guardLoaderEnvOverrides(payload); err != nil {
 			return err
 		}
 	}
