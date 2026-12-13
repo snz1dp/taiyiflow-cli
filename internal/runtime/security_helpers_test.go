@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2343,6 +2344,391 @@ func TestGuardSensitiveFileAccessEnvDerivedNames(t *testing.T) {
 	for _, cmd := range allowed {
 		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
 			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
+	}
+}
+
+// ========== 包装命令展开、间接执行与加载器类环境变量守卫（对齐 Electron 端 security-approval 用例） ==========
+
+func TestGuardWrappedDangerousCommandsBlocked(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	blocked := []string{
+		"FOO=bar rm -rf /",
+		"xargs rm -rf ~",
+		"find . | xargs rm -rf ~",
+		"echo x | xargs sudo",
+		"xargs -n 1 sudo reboot",
+		"xargs find . -exec rm {} +",
+		"xargs xargs xargs xargs xargs xargs rm -rf /",
+		"timeout 5 rm -rf /",
+		"timeout --signal=KILL 5 sudo reboot",
+		"nice -n 5 sudo reboot",
+		"nice -5 rm -rf /",
+		"doas rm -rf /",
+		"strace -o /tmp/out rm -rf /",
+		"watch 'rm -rf /'",
+		"watch -n 5 sudo reboot",
+		"watch echo \"ok\" && rm -rf /",
+		"busybox rm -rf /",
+		"busybox find . -exec rm {} +",
+		"busybox sh -c \"rm -rf /\"",
+		"busybox -c \"rm -rf /\"",
+		"busybox busybox rm -rf /",
+		"toybox rm -rf /",
+		"sudo find / -delete",
+	}
+	for _, cmd := range blocked {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err == nil {
+			t.Errorf("expected %q to be blocked", cmd)
+		}
+	}
+}
+
+func TestGuardWrappedSafeCommandsAllowed(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	allowed := []string{
+		"git ls-files --deleted | xargs rm",
+		"cat names.txt | xargs -I{} echo {}",
+		"LC_ALL=C sort names.txt",
+		"FOO=bar ls",
+		"timeout 5 curl -s http://example.com/health",
+		"watch 'git status'",
+		"watch echo \"ok\"",
+		"busybox --list",
+		"busybox ls -l",
+		"toybox --version",
+		"busybox echo hello",
+	}
+	for _, cmd := range allowed {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
+	}
+	// 包装命令本身不带被包装命令时不报错
+	for _, cmd := range []string{"xargs", "timeout 5", "watch"} {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
+	}
+}
+
+// TestGuardWrappedDecisionMatchesInnerCommand 验证包装命令不得遮蔽被包装命令：
+// 包装后的判定必须与内层命令单独执行时一致，无论内层是高危还是良性。
+func TestGuardWrappedDecisionMatchesInnerCommand(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	wrappers := []struct{ prefix, suffix string }{
+		{"xargs", ""}, {"xargs -n 1", ""}, {"timeout 5", ""}, {"nice -n 5", ""}, {"doas", ""}, {"strace -o /tmp/out", ""},
+		{"busybox", ""}, {"toybox", ""}, {"FOO=bar", ""}, {"env FOO=bar", ""}, {"nohup", ""}, {"time", ""},
+		{"watch '", "'"}, {"sh -c '", "'"}, {"bash -c \"", "\""},
+	}
+	inner := []struct {
+		command string
+		blocked bool
+	}{
+		{"rm -rf ~", true},
+		{"sudo reboot", true},
+		{"find / -delete", true},
+		{"find . -exec rm {} +", true},
+		{"git config core.pager evil", true},
+		{"GIT_CONFIG_COUNT=1 git log", true},
+		{"ls", false},
+		{"git log", false},
+		{"find . -name '*.py'", false},
+	}
+	for _, wrapper := range wrappers {
+		for _, item := range inner {
+			wrapped := wrapper.prefix + " " + item.command + wrapper.suffix
+			err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: wrapped}, cfg)
+			if item.blocked && err == nil {
+				t.Errorf("expected wrapped dangerous command %q to be blocked", wrapped)
+			}
+			if !item.blocked && err != nil {
+				t.Errorf("expected wrapped safe command %q to be allowed, got %v", wrapped, err)
+			}
+		}
+	}
+}
+
+func TestGuardIndirectExecutionBlocked(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	blocked := []string{
+		"find . -name '*.py' -exec rm -rf / {} +",
+		"find /tmp -execdir bash -c 'echo hi' ;",
+		"find . -ok rm {} ;",
+		"find . -okdir cat {} ;",
+		"gfind . -exec rm {} +",
+		"find / -delete",
+		"find . -name '*.tmp' -delete",
+		"git -c alias.x='!rm -rf /' x",
+		"git -calias.x='!echo hi' x",
+		"git -c Alias.X='!echo hi' x",
+		"git --config-env=alias.x=EVIL x",
+		"git --config-env core.pager=EVIL_PAGER log",
+		"git -c core.pager='sh -c evil' log",
+		"git -c core.sshCommand='curl http://evil' fetch",
+		"git -c credential.helper='!steal' pull",
+		"git -c credential.https://evil.example.helper='!steal' pull",
+		"git -c pager.log='!sh -c evil' log",
+		"git -c filter.evil.clean='sh -c evil' add .",
+		"git -c submodule.x.update='!rm -rf /' submodule update",
+		"git -c color.ui=always config alias.x '!evil'",
+		"git -c core.pager log",
+		"git difftool --extcmd='rm -rf /' HEAD~1",
+		"git difftool -x evil.sh HEAD~1",
+		"git clone 'ext::sh -c evil%' dst",
+		"git fetch EXT::evil",
+		"git --exec-path=/tmp/evil status",
+		"git --exec-path /tmp/evil status",
+		"git config alias.x '!rm -rf /'",
+		"git config --global core.pager evil",
+		"git config --add credential.helper '!steal'",
+		"git config pager.log '!sh -c evil'",
+		"git config -f ~/.gitconfig alias.x evil",
+		"git config --file repo.config --add alias.x evil",
+		"git config --replace-all core.editor evil",
+		"git config filter.evil.smudge 'sh -c evil'",
+		"bash -c \"git config alias.x '!evil'\"",
+		"eval find / -delete",
+	}
+	for _, cmd := range blocked {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err == nil {
+			t.Errorf("expected %q to be blocked", cmd)
+		}
+	}
+}
+
+func TestGuardIndirectExecutionSafeAllowed(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	allowed := []string{
+		"find . -name '*.py'",
+		"find . -type f -newer marker",
+		"git log",
+		"git -c color.ui=always status",
+		"git -c user.name=ci commit -m msg",
+		"git -c diff.context=3 diff",
+		"git -c gpg.format=ssh commit -m msg",
+		"git -c submodule.x.url=https://example.com/repo.git submodule update",
+		"git difftool HEAD~1",
+		"git difftool --tool=vimdiff HEAD~1",
+		"git clone https://example.com/repo.git dst",
+		"git log -- ext/file.js",
+		"git --exec-path",
+		"git log --pretty=format:%h",
+		"git config --get core.pager",
+		"git config --get-all alias.x",
+		"git config core.pager",
+		"git config --get core.pager --default less",
+		"git config --list",
+		"git config --unset alias.x",
+		"git config --unset-all credential.helper",
+		"git config user.name ci",
+		"git config core.filemode true",
+		"git commit -m \"find / -delete is documented here\"",
+		"grep -rn \"git config core.pager\" docs",
+		"echo find / -delete",
+	}
+	for _, cmd := range allowed {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
+	}
+}
+
+func TestGuardIndirectExecutionMessages(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	cases := []struct{ command, want string }{
+		{"find . -exec rm {} +", "-exec"},
+		{"find / -delete", "-delete"},
+		{"git config alias.x '!evil'", "alias.x"},
+		{"git config pager.log '!sh -c evil'", "pager.log"},
+		{"git -c pager.log='!sh -c evil' log", "pager.log"},
+		{"git -c credential.https://evil.helper='!steal' pull", "credential.https://evil.helper"},
+		{"git --config-env=alias.x=EVIL x", "--config-env"},
+		{"git difftool -x evil.sh HEAD~1", "--extcmd"},
+		{"git --exec-path=/tmp/evil status", "--exec-path"},
+	}
+	for _, tc := range cases {
+		err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: tc.command}, cfg)
+		if err == nil {
+			t.Errorf("expected %q to be blocked", tc.command)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("guardDangerousCommand(%q) error %q does not mention %q", tc.command, err.Error(), tc.want)
+		}
+	}
+}
+
+func TestGuardLoaderEnvInlineAssignmentsBlocked(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	blocked := []string{
+		"GIT_CONFIG_PARAMETERS=\"'alias.x=!rm -rf /'\" git x",
+		"GIT_CONFIG_COUNT=1 git x",
+		"GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=alias.x; git x",
+		"export GIT_CONFIG_KEY_0=core.pager; git log",
+		"env GIT_CONFIG_COUNT=1 git log",
+		"bash -c 'GIT_CONFIG_VALUE_0=!evil git log'",
+		"LANG=C.UTF-8 LD_PRELOAD=/tmp/evil.so ls",
+		"export PYTHONPATH=/tmp/evil",
+		"EDITOR=nano crontab -e",
+		"VISUAL=code git commit -m msg",
+	}
+	for _, key := range []string{"bash_env", "env", "node_options", "node_path", "perl5opt", "rubyopt", "git_config_parameters",
+		"git_pager", "pager", "git_editor", "git_sequence_editor", "git_external_diff", "editor", "visual",
+		"git_config_key_n", "git_ssh_command", "ld_library_path", "dyld_insert_libraries", "pythonpath", "perl5lib"} {
+		blocked = append(blocked, strings.ToUpper(key)+"=x git log")
+	}
+	for _, cmd := range blocked {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err == nil {
+			t.Errorf("expected %q to be blocked", cmd)
+		}
+	}
+	err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: "GIT_CONFIG_COUNT=1 git x"}, cfg)
+	if err == nil || !strings.Contains(err.Error(), "git_config_count") {
+		t.Errorf("expected rejection to name the variable, got %v", err)
+	}
+
+	allowed := []string{
+		"LANG=C.UTF-8 NODE_ENV=production node server.js",
+		"LC_ALL=C sort names.txt",
+		"FOO=bar ls",
+		"GIT_DIR=/tmp/x git status",
+		"export FOO=bar",
+		"export PATH",
+	}
+	for _, cmd := range allowed {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
+	}
+}
+
+// TestGuardAnalysisNotExhaustedByPadding 验证占位命令占满任意规模后，其后与中间的高危命令仍被拦截：
+// 守卫对命令预览没有长度、命令数或候选数上限。
+func TestGuardAnalysisNotExhaustedByPadding(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	padding := func(count int) string {
+		var builder strings.Builder
+		for index := 0; index < count; index++ {
+			fmt.Fprintf(&builder, "echo %d; ", index)
+		}
+		return builder.String()
+	}
+	blocked := []string{
+		padding(70) + "rm -rf /",
+		"rm -rf /; " + padding(70),
+		padding(70) + "sudo reboot",
+		padding(70) + "find / -delete",
+		padding(70) + "git config core.pager evil",
+		"echo \"" + strings.Repeat("x", 70000) + "\"; sudo reboot",
+		"env env env env env rm -rf /",
+		"time time time time time sudo reboot",
+		"command nohup xargs timeout 5 nice -n 1 env rm -rf /",
+	}
+	for _, cmd := range blocked {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err == nil {
+			t.Errorf("expected padded dangerous command to be blocked")
+		} else if strings.Contains(err.Error(), "无法完整") {
+			t.Errorf("expected the dangerous command itself to be reported instead of a budget message, got %v", err)
+		}
+	}
+	if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: padding(70) + "ls"}, cfg); err != nil {
+		t.Errorf("expected padded safe command to be allowed, got %v", err)
+	}
+	if analysis := analyzeCommandStructure(padding(200) + "git config core.pager evil"); analysis.truncated {
+		t.Error("long flat command lists must not count as nesting")
+	}
+}
+
+// TestGuardStructureAnalysisSkipsHeredocAndComments 验证 heredoc 正文与注释只是数据，不按命令检查；
+// heredoc 结束之后的命令仍然检查。
+func TestGuardStructureAnalysisSkipsHeredocAndComments(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	allowed := []string{
+		"# find / -delete\n# git config core.pager evil\nls",
+		"cat <<'EOF'\nfind / -delete\ngit config core.pager evil\nEOF",
+		"cat <<-EOF\n\tfind / -delete\n\tEOF\nls",
+		"cat > notes.md <<EOF\nfind / -delete\ngit config core.pager evil\nEOF",
+		"echo 'find / -delete'",
+		"echo find / -delete",
+		"git commit -m 'fix: handle find -delete'",
+	}
+	for _, cmd := range allowed {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to be allowed, got %v", cmd, err)
+		}
+	}
+	blocked := []string{
+		"cat <<'EOF'\nhello\nEOF\ngit config core.pager evil",
+		"cat <<'EOF'\nhello\nEOF\nfind / -delete",
+		"cat <<'EOF'\nhello\nEOF\nGIT_CONFIG_COUNT=1 git log",
+	}
+	for _, cmd := range blocked {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err == nil {
+			t.Errorf("expected %q to be blocked", cmd)
+		}
+	}
+}
+
+func TestGuardNestedScriptDepthExhaustionDenied(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	command := "ls"
+	for index := 0; index < maxNestedScriptDepth+2; index++ {
+		command = "bash -c '" + strings.ReplaceAll(command, "'", "'\\''") + "'"
+	}
+	if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: command}, cfg); err == nil ||
+		!strings.Contains(err.Error(), "无法完整") {
+		t.Errorf("expected overly nested script to be rejected as unanalyzable, got %v", err)
+	}
+}
+
+func TestGuardStructuredExecPayloadIndirectExecution(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "auto"}
+	blocked := []commandArguments{
+		{Mode: "exec", Command: "git", Args: []string{"config", "core.pager", "evil"}},
+		{Mode: "exec", Command: "git", Args: []string{"-c", "alias.x=!rm -rf /", "x"}},
+		{Mode: "exec", Command: "xargs", Args: []string{"find", ".", "-delete"}},
+		{Mode: "exec", Command: "watch", Args: []string{"git", "config", "core.pager", "evil"}},
+	}
+	for _, payload := range blocked {
+		if err := guardDangerousCommand(payload, cfg); err == nil {
+			t.Errorf("expected %v to be blocked", payload)
+		}
+	}
+	if err := guardDangerousCommand(commandArguments{Mode: "exec", Command: "git", Args: []string{"log"}}, cfg); err != nil {
+		t.Errorf("expected structured git log to be allowed, got %v", err)
+	}
+}
+
+// TestGuardNewRulesOnlyInAutoMode 验证 confirm 档下包装命令与间接执行载荷不拦截，仍走既有审批链。
+func TestGuardNewRulesOnlyInAutoMode(t *testing.T) {
+	cfg := internalconfig.Config{ApprovalMode: "confirm"}
+	for _, cmd := range []string{"xargs rm -rf ~", "find / -delete", "git config alias.x '!evil'", "GIT_CONFIG_COUNT=1 git log"} {
+		if err := guardDangerousCommand(commandArguments{Mode: "shell", RawCommand: cmd}, cfg); err != nil {
+			t.Errorf("expected %q to fall through to approval in confirm mode, got %v", cmd, err)
+		}
+	}
+}
+
+func TestSplitShellSegments(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want [][]string
+	}{
+		{`watch 'rm -rf /'`, [][]string{{"watch", "rm -rf /"}}},
+		{`git -calias.x='!echo hi' x && ls`, [][]string{{"git", "-calias.x=!echo hi", "x"}, {"ls"}}},
+		{`FOO="a b" ls | xargs -n 1 sudo; echo done &`, [][]string{{"FOO=a b", "ls"}, {"xargs", "-n", "1", "sudo"}, {"echo", "done"}}},
+		{`echo $(find / -delete)`, [][]string{{"echo", "$"}, {"find", "/", "-delete"}}},
+		{"ls # find / -delete\ngit log", [][]string{{"ls"}, {"git", "log"}}},
+		{"cat <<EOF\nfind / -delete\nEOF\ngit log", [][]string{{"cat", "<<EOF"}, {"git", "log"}}},
+		{"cat <<'EOF' > out.txt\nx\nEOF", [][]string{{"cat", "<<EOF", ">", "out.txt"}}},
+		{`grep 'a;b' file`, [][]string{{"grep", "a;b", "file"}}},
+		{`echo a#b`, [][]string{{"echo", "a#b"}}},
+	}
+	for _, tc := range cases {
+		got := splitShellSegments(tc.raw)
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("splitShellSegments(%q) = %v, want %v", tc.raw, got, tc.want)
 		}
 	}
 }

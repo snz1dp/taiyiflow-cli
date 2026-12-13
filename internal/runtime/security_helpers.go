@@ -662,6 +662,737 @@ func matchCommandName(preview string, names ...string) string {
 	return ""
 }
 
+// ========== 包装命令展开与间接执行守卫（对齐 Electron 端 shell-command-analysis.js 与 security.js） ==========
+
+// maxNestedScriptDepth 是脚本字符串（sh -c、watch、eval 等经空格拼接后交给 sh -c 的内容）重新分词的嵌套上限。
+// 超出后剩余内容无法核实，按无法完整检查拒绝；argv 逐层展开（xargs rm 等不重新分词）不占用嵌套预算。
+const maxNestedScriptDepth = 16
+
+// commandCandidate 是命令结构分析得到的一个处于命令位置的命令：base 为去掉路径与引号的小写命令名。
+type commandCandidate struct {
+	base string
+	args []string
+}
+
+// commandAnalysis 是按包装命令展开后的命令结构。
+type commandAnalysis struct {
+	candidates     []commandCandidate
+	envAssignments []string // 命令行内 VAR=value 赋值的变量名（小写）
+	truncated      bool     // 嵌套脚本超出上限，仍有内容未检查
+}
+
+// commandValueWrapperSpec 描述执行其后命令的包装命令：short/long 为需要单独取值的选项，
+// positional 为命令前需跳过的位置参数个数，shell 表示其后的参数经空格拼接后交给 sh -c 执行。
+type commandValueWrapperSpec struct {
+	short      string
+	long       []string
+	positional int
+	shell      bool
+}
+
+var commandValueWrappers = map[string]commandValueWrapperSpec{
+	"xargs":   {short: "ILnPsdEaeJRS", long: []string{"arg-file", "delimiter", "eof", "ignore-case", "max-lines", "max-args", "max-procs", "size"}},
+	"timeout": {short: "sk", long: []string{"signal", "kill-after"}, positional: 1},
+	"nice":    {short: "n", long: []string{"adjustment"}},
+	"doas":    {short: "uC", long: []string{"user", "config"}},
+	"strace":  {short: "abeopsSuI", long: []string{"output", "expr", "attach", "string-limit", "user", "columns", "interruptible", "sort-summary"}},
+	"watch":   {short: "n", long: []string{"interval"}, shell: true},
+	"sudo":    {short: "ugpCDrTtU", long: []string{"user", "group", "host", "prompt", "chdir", "role", "type", "timeout", "other-user"}},
+}
+
+// commandOnlyWrappers 之后直接跟命令、且选项不取值（个别除外）的包装命令。
+var commandOnlyWrappers = map[string]bool{
+	"command": true, "exec": true, "nohup": true, "time": true, "builtin": true,
+}
+
+// appletWrappers 是多调用二进制：第一个非选项参数是要执行的内置命令；busybox 的 -c 交给 sh -c 执行。
+var appletWrappers = map[string]bool{"busybox": true, "toybox": true}
+
+// shellScriptHosts 是带 -c 时把其后字符串交给 shell 执行的解释器。
+var shellScriptHosts = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
+
+// unwrappedCommand 是包装命令展开后的内容：isScript 为 true 时 script 交给 sh -c 执行，否则 executable/args 是被包装的命令。
+type unwrappedCommand struct {
+	isScript   bool
+	script     string
+	executable string
+	args       []string
+}
+
+// analyzeCommandStructure 把命令预览按操作符切成命令段，跳过行内变量赋值，并逐层展开包装命令，
+// 得到所有处于命令位置的命令及其参数；同时记录行内赋值的环境变量名。
+func analyzeCommandStructure(preview string) commandAnalysis {
+	analysis := commandAnalysis{}
+	analysis.visitRaw(preview, 0)
+	return analysis
+}
+
+func (a *commandAnalysis) visitRaw(raw string, depth int) {
+	for _, words := range splitShellSegments(raw) {
+		index := 0
+		for index < len(words) && isEnvAssignmentWord(words[index]) {
+			a.recordEnvAssignment(words[index])
+			index++
+		}
+		if index >= len(words) {
+			continue
+		}
+		a.visit(words[index], words[index+1:], depth)
+	}
+}
+
+func (a *commandAnalysis) visit(executable string, args []string, depth int) {
+	// 包装命令展开后仍可能带着 VAR=value 前缀（如 time FOO=bar ls、sh -c "FOO=bar ls" 重新分词后的段），
+	// 赋值不占命令位，记录后继续取真正的命令。
+	for isEnvAssignmentWord(executable) {
+		a.recordEnvAssignment(executable)
+		if len(args) == 0 {
+			return
+		}
+		executable, args = args[0], args[1:]
+	}
+	base := normalizeCommandWord(executable)
+	if base == "" {
+		return
+	}
+	a.candidates = append(a.candidates, commandCandidate{base: base, args: args})
+	if script, ok := shellScriptArgument(base, args); ok {
+		a.visitScript(script, depth)
+		return
+	}
+	if base == "export" {
+		for _, word := range args {
+			if isEnvAssignmentWord(word) {
+				a.recordEnvAssignment(word)
+			}
+		}
+		return
+	}
+	if base == "eval" {
+		a.visitScript(strings.Join(args, " "), depth)
+		return
+	}
+	var unwrapped *unwrappedCommand
+	switch {
+	case base == "env":
+		unwrapped = unwrapEnvWrapper(args, a)
+	case commandOnlyWrappers[base]:
+		unwrapped = unwrapCommandWrapper(base, args)
+	case isCommandValueWrapper(base):
+		unwrapped = unwrapValueWrapper(base, args)
+	case appletWrappers[base]:
+		unwrapped = unwrapAppletWrapper(base, args)
+	}
+	if unwrapped == nil {
+		return
+	}
+	if unwrapped.isScript {
+		a.visitScript(unwrapped.script, depth)
+		return
+	}
+	a.visit(unwrapped.executable, unwrapped.args, depth)
+}
+
+func (a *commandAnalysis) visitScript(script string, depth int) {
+	if strings.TrimSpace(script) == "" {
+		return
+	}
+	if depth >= maxNestedScriptDepth {
+		a.truncated = true
+		return
+	}
+	a.visitRaw(script, depth+1)
+}
+
+func (a *commandAnalysis) recordEnvAssignment(word string) {
+	equal := strings.IndexByte(word, '=')
+	if equal <= 0 {
+		return
+	}
+	a.envAssignments = append(a.envAssignments, word[:equal])
+}
+
+// shellScriptArgument 返回 shell 解释器 -c（或含 c 的短选项组合）后的脚本字符串。
+func shellScriptArgument(base string, args []string) (string, bool) {
+	if !shellScriptHosts[base] {
+		return "", false
+	}
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		if arg != "-c" && !isShortFlagWith(arg, 'c') {
+			continue
+		}
+		if index+1 >= len(args) {
+			return "", false
+		}
+		return args[index+1], true
+	}
+	return "", false
+}
+
+func isShortFlagWith(arg string, flag byte) bool {
+	if len(arg) < 3 || arg[0] != '-' {
+		return false
+	}
+	for index := 1; index < len(arg); index++ {
+		c := arg[index]
+		if !(c >= 'a' && c <= 'z') {
+			return false
+		}
+	}
+	return strings.IndexByte(arg, flag) >= 0
+}
+
+// unwrapEnvWrapper 跳过 env 的选项与 VAR=value 参数，-S 之后的参数拼接为脚本。
+func unwrapEnvWrapper(args []string, analysis *commandAnalysis) *unwrappedCommand {
+	index := 0
+loop:
+	for index < len(args) {
+		token := args[index]
+		switch {
+		case token == "--":
+			index++
+			break loop
+		case isEnvAssignmentWord(token):
+			analysis.recordEnvAssignment(token)
+			index++
+		case token == "-u" || token == "--unset" || token == "-C" || token == "--chdir":
+			index += 2
+		case token == "-S" || token == "--split-string":
+			return &unwrappedCommand{isScript: true, script: strings.Join(args[index+1:], " ")}
+		case strings.HasPrefix(token, "-"):
+			index++
+		default:
+			break loop
+		}
+	}
+	if index >= len(args) {
+		return nil
+	}
+	return &unwrappedCommand{executable: args[index], args: args[index+1:]}
+}
+
+func unwrapCommandWrapper(base string, args []string) *unwrappedCommand {
+	index := 0
+loop:
+	for index < len(args) {
+		token := args[index]
+		if token == "--" {
+			index++
+			break loop
+		}
+		takesValue := (base == "exec" && token == "-a") ||
+			(base == "time" && (token == "-o" || token == "--output" || token == "-f" || token == "--format"))
+		if takesValue {
+			index += 2
+			continue
+		}
+		if strings.HasPrefix(token, "-") {
+			index++
+			continue
+		}
+		break loop
+	}
+	if index >= len(args) {
+		return nil
+	}
+	return &unwrappedCommand{executable: args[index], args: args[index+1:]}
+}
+
+func unwrapValueWrapper(base string, args []string) *unwrappedCommand {
+	spec := commandValueWrappers[base]
+	index := 0
+loop:
+	for index < len(args) {
+		token := args[index]
+		if token == "--" {
+			index++
+			break loop
+		}
+		if strings.HasPrefix(token, "--") {
+			if !strings.Contains(token, "=") && containsString(spec.long, token[2:]) {
+				index += 2
+			} else {
+				index++
+			}
+			continue
+		}
+		if len(token) > 1 && token[0] == '-' {
+			if len(token) == 2 && strings.IndexByte(spec.short, token[1]) >= 0 {
+				index += 2
+			} else {
+				index++
+			}
+			continue
+		}
+		break loop
+	}
+	index += spec.positional
+	if index >= len(args) {
+		return nil
+	}
+	rest := args[index:]
+	if spec.shell {
+		return &unwrappedCommand{isScript: true, script: strings.Join(rest, " ")}
+	}
+	return &unwrappedCommand{executable: rest[0], args: rest[1:]}
+}
+
+func unwrapAppletWrapper(base string, args []string) *unwrappedCommand {
+	if base == "busybox" && len(args) > 0 && args[0] == "-c" {
+		return &unwrappedCommand{isScript: true, script: strings.Join(args[1:], " ")}
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return nil
+	}
+	return &unwrappedCommand{executable: args[0], args: args[1:]}
+}
+
+func isCommandValueWrapper(base string) bool {
+	_, ok := commandValueWrappers[base]
+	return ok
+}
+
+func containsString(items []string, item string) bool {
+	for _, candidate := range items {
+		if candidate == item {
+			return true
+		}
+	}
+	return false
+}
+
+type shellHeredoc struct {
+	delimiter string
+	stripTabs bool
+	endIndex  int
+}
+
+// splitShellSegments 按 shell 操作符（; & | 换行、括号、反引号、花括号）把命令行切成命令段，
+// 返回每段去掉引号与转义后的词。引号内的操作符不切分；注释与 heredoc 正文不进入任何段，
+// heredoc 操作符本身保留为一个词。
+func splitShellSegments(raw string) [][]string {
+	var segments [][]string
+	var words []string
+	var current strings.Builder
+	started := false
+	var quote byte
+	var pending []shellHeredoc
+
+	pushToken := func() {
+		if !started {
+			return
+		}
+		words = append(words, current.String())
+		current.Reset()
+		started = false
+	}
+	pushSegment := func() {
+		pushToken()
+		if len(words) > 0 {
+			segments = append(segments, words)
+			words = nil
+		}
+	}
+
+	for index := 0; index < len(raw); index++ {
+		char := raw[index]
+		var next byte
+		if index+1 < len(raw) {
+			next = raw[index+1]
+		}
+
+		if quote == '\'' {
+			if char == '\'' {
+				quote = 0
+			} else {
+				current.WriteByte(char)
+			}
+			started = true
+			continue
+		}
+		if quote == '"' {
+			switch {
+			case char == '"':
+				quote = 0
+				started = true
+			case char == '\\' && index+1 < len(raw):
+				if next == '\n' {
+					index++
+					continue
+				}
+				current.WriteByte(next)
+				index++
+				started = true
+			default:
+				current.WriteByte(char)
+				started = true
+			}
+			continue
+		}
+
+		switch {
+		case char == '\'' || char == '"':
+			quote = char
+			started = true
+		case char == '#' && !started:
+			if lineEnd := strings.IndexByte(raw[index:], '\n'); lineEnd >= 0 {
+				index += lineEnd - 1
+			} else {
+				index = len(raw) - 1
+			}
+		case char == '\\':
+			if next == '\n' {
+				index++
+				continue
+			}
+			started = true
+			if index+1 < len(raw) {
+				current.WriteByte(next)
+				index++
+			} else {
+				current.WriteByte(char)
+			}
+		case char == '$' && next == '\'':
+			started = true
+			index += 2
+			for index < len(raw) && raw[index] != '\'' {
+				if raw[index] == '\\' && index+1 < len(raw) {
+					current.WriteByte(raw[index+1])
+					index += 2
+					continue
+				}
+				current.WriteByte(raw[index])
+				index++
+			}
+		case char == ' ' || char == '\t' || char == '\r':
+			pushToken()
+		case char == '\n' || char == ';':
+			if char == ';' && next == ';' {
+				index++
+			}
+			pushSegment()
+			if char == '\n' && len(pending) > 0 {
+				index = skipHeredocBodies(raw, index, pending)
+				pending = nil
+			}
+		case char == '|' || char == '(' || char == ')' || char == '`' || char == '{' || char == '}':
+			if char == '|' && next == '|' {
+				index++
+			}
+			pushSegment()
+		case char == '&':
+			var previous byte
+			if index > 0 {
+				previous = raw[index-1]
+			}
+			if previous == '>' || next == '>' {
+				current.WriteByte(char)
+				started = true
+				continue
+			}
+			if next == '&' {
+				index++
+			}
+			pushSegment()
+		case char == '<' && next == '<' && (index+2 >= len(raw) || raw[index+2] != '<') && (index == 0 || raw[index-1] != '<'):
+			if heredoc, ok := parseShellHeredoc(raw, index+2); ok {
+				current.WriteString("<<")
+				if heredoc.stripTabs {
+					current.WriteByte('-')
+				}
+				current.WriteString(heredoc.delimiter)
+				started = true
+				pending = append(pending, heredoc)
+				index = heredoc.endIndex
+			} else {
+				current.WriteByte(char)
+				started = true
+			}
+		default:
+			current.WriteByte(char)
+			started = true
+		}
+	}
+	pushToken()
+	if len(words) > 0 {
+		segments = append(segments, words)
+	}
+	return segments
+}
+
+// parseShellHeredoc 解析 << 或 <<- 之后直到空白或操作符为止的定界符，endIndex 指向定界符的最后一个字符。
+func parseShellHeredoc(raw string, start int) (shellHeredoc, bool) {
+	heredoc := shellHeredoc{}
+	index := start
+	if index < len(raw) && raw[index] == '-' {
+		heredoc.stripTabs = true
+		index++
+	}
+	for index < len(raw) && (raw[index] == ' ' || raw[index] == '\t') {
+		index++
+	}
+	var delimiter strings.Builder
+	var quote byte
+	for index < len(raw) {
+		char := raw[index]
+		if quote != 0 {
+			if char == quote {
+				quote = 0
+			} else {
+				delimiter.WriteByte(char)
+			}
+			index++
+			continue
+		}
+		switch {
+		case char == '\'' || char == '"':
+			quote = char
+			index++
+		case char == '\\':
+			index++
+			if index < len(raw) {
+				delimiter.WriteByte(raw[index])
+				index++
+			}
+		case strings.IndexByte(" \t\r\n;|&<>()", char) >= 0:
+			return finishShellHeredoc(heredoc, delimiter.String(), index)
+		default:
+			delimiter.WriteByte(char)
+			index++
+		}
+	}
+	return finishShellHeredoc(heredoc, delimiter.String(), index)
+}
+
+func finishShellHeredoc(heredoc shellHeredoc, delimiter string, index int) (shellHeredoc, bool) {
+	if delimiter == "" {
+		return heredoc, false
+	}
+	heredoc.delimiter = delimiter
+	heredoc.endIndex = index - 1
+	return heredoc, true
+}
+
+// skipHeredocBodies 跳过换行之后各 heredoc 的正文，返回消费到的最后一个字符下标。
+func skipHeredocBodies(raw string, newlineIndex int, heredocs []shellHeredoc) int {
+	index := newlineIndex + 1
+	for _, heredoc := range heredocs {
+		terminated := false
+		for index < len(raw) {
+			lineEnd := strings.IndexByte(raw[index:], '\n')
+			if lineEnd == -1 {
+				lineEnd = len(raw) - index
+			}
+			line := strings.TrimSuffix(raw[index:index+lineEnd], "\r")
+			terminator := line
+			if heredoc.stripTabs {
+				terminator = strings.TrimLeft(line, "\t")
+			}
+			index += lineEnd + 1
+			if terminator == heredoc.delimiter {
+				terminated = true
+				break
+			}
+		}
+		if !terminated {
+			return len(raw) - 1
+		}
+	}
+	return index - 1
+}
+
+var findExecutableNames = map[string]bool{"find": true, "gfind": true}
+var findExecFlags = map[string]bool{"-exec": true, "-execdir": true, "-ok": true, "-okdir": true}
+
+// gitInjectionKeys 是 git -c/--config-env 中值会被 git 自身执行的固定配置键（小写）。
+var gitInjectionKeys = map[string]bool{
+	"core.editor": true, "core.pager": true, "core.sshcommand": true, "core.fsmonitor": true, "core.askpass": true,
+	"core.gitproxy": true, "core.hookspath": true, "core.alternaterefscommand": true, "diff.external": true,
+	"sequence.editor": true, "interactive.difffilter": true, "gpg.program": true, "gpg.ssh.program": true,
+	"sendemail.sendmailcmd": true, "uploadpack.packobjectshook": true, "instaweb.httpd": true, "man.cmd": true,
+}
+
+// gitInjectionSections 整段拦截：段内键名含任意子串（如 credential.<url>.helper），逐键穷举不可靠。
+var gitInjectionSections = []string{"alias.", "credential.", "pager."}
+
+// gitInjectionSubkeys 匹配形如 <段>.<任意名>.<可执行子键> 的配置键。
+var gitInjectionSubkeys = regexp.MustCompile(`^(?:filter\..+\.(?:clean|smudge|process)|diff\..+\.(?:textconv|command)|difftool\..+\.cmd|mergetool\..+\.(?:cmd|path)|browser\..+\.(?:cmd|path)|man\..+\.(?:cmd|path)|merge\..+\.driver|tar\..+\.command|submodule\..+\.update)$`)
+
+func isGitInjectionKey(keyLower string) bool {
+	if gitInjectionKeys[keyLower] {
+		return true
+	}
+	for _, section := range gitInjectionSections {
+		if strings.HasPrefix(keyLower, section) {
+			return true
+		}
+	}
+	return gitInjectionSubkeys.MatchString(keyLower)
+}
+
+// guardIndirectExecution 拦截 argv 命令位分析看不到的间接执行：find -exec 族与 -delete 的谓词范围、
+// git 配置注入键、ext:: 远程传输、--exec-path、difftool --extcmd，以及 git config 写入可执行配置键。
+// 保守粒度：无法静态核实实际执行内容的一律拒绝。
+func guardIndirectExecution(analysis commandAnalysis) error {
+	if analysis.truncated {
+		return newToolError("PERMISSION_DENIED", "命令嵌套层级过深，无法完整进行安全检查，请拆分命令或切换为每次确认后再执行")
+	}
+	for _, candidate := range analysis.candidates {
+		if findExecutableNames[candidate.base] {
+			for _, arg := range candidate.args {
+				if findExecFlags[arg] {
+					return newToolError("PERMISSION_DENIED", "检测到 find 间接执行子命令（%s），无法核实实际执行内容，请切换为每次确认后再执行", arg)
+				}
+			}
+			if containsString(candidate.args, "-delete") {
+				return newToolError("PERMISSION_DENIED", "检测到 find -delete 批量删除，删除范围无法静态核实，请切换为每次确认后再执行")
+			}
+		}
+		if candidate.base == "git" {
+			if message := gitConfigInjectionMessage(candidate.args); message != "" {
+				return newToolError("PERMISSION_DENIED", "%s", message)
+			}
+			if message := gitIndirectExecutionMessage(candidate.args); message != "" {
+				return newToolError("PERMISSION_DENIED", "%s", message)
+			}
+			if message := gitConfigWriteMessage(candidate.args); message != "" {
+				return newToolError("PERMISSION_DENIED", "%s", message)
+			}
+		}
+	}
+	return nil
+}
+
+// gitConfigInjectionMessage 检查 git -c key=value / --config-env key=VAR 中的可执行配置键。
+// --config-env 的值是环境变量名，真实载荷在 argv 中不可见，直接拒绝。
+func gitConfigInjectionMessage(args []string) string {
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		var value string
+		fromEnv := false
+		switch {
+		case (arg == "-c" || arg == "--config-env") && index+1 < len(args):
+			value = args[index+1]
+			fromEnv = arg == "--config-env"
+		case len(arg) > 2 && strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--"):
+			value = arg[2:]
+		case strings.HasPrefix(arg, "--config-env="):
+			value = arg[len("--config-env="):]
+			fromEnv = true
+		default:
+			continue
+		}
+		key, _, _ := strings.Cut(value, "=")
+		keyLower := strings.ToLower(strings.TrimSpace(key))
+		if !isGitInjectionKey(keyLower) {
+			continue
+		}
+		if fromEnv {
+			return fmt.Sprintf("检测到 git 配置注入可执行键（%s，值由 --config-env 从环境变量读取、无法静态核实），请切换为每次确认后再执行", key)
+		}
+		return fmt.Sprintf("检测到 git 配置注入可执行键（%s），无法静态核实其执行内容，请切换为每次确认后再执行", key)
+	}
+	return ""
+}
+
+// gitIndirectExecutionMessage 检查 difftool --extcmd、ext:: 远程传输与 --exec-path 这三个 argv 命令位之外的执行入口。
+func gitIndirectExecutionMessage(args []string) string {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "ext::") {
+			return "检测到 git ext:: 远程传输可执行任意命令，无法核实实际执行内容，请切换为每次确认后再执行"
+		}
+	}
+	// 不带值的 --exec-path 只打印当前路径
+	for index, arg := range args {
+		if (arg == "--exec-path" || strings.HasPrefix(arg, "--exec-path=")) &&
+			(strings.Contains(arg, "=") || index+1 < len(args)) {
+			return "检测到 git --exec-path 指定外部子命令的查找目录，无法核实实际执行内容，请切换为每次确认后再执行"
+		}
+	}
+	for index, arg := range args {
+		if arg != "difftool" {
+			continue
+		}
+		for _, option := range args[index+1:] {
+			if option == "-x" || strings.HasPrefix(option, "-x=") || option == "--extcmd" || strings.HasPrefix(option, "--extcmd=") {
+				return "检测到 git difftool 外部命令执行（--extcmd），无法核实实际执行内容，请切换为每次确认后再执行"
+			}
+		}
+	}
+	return ""
+}
+
+// gitConfigWriteMessage 检查 git config <可执行键> <值>：写入后持久化到配置文件，之后任何 git 调用都会执行。
+func gitConfigWriteMessage(args []string) string {
+	index := 0
+	for index < len(args) && strings.HasPrefix(args[index], "-") {
+		if containsString([]string{"-c", "--config-env", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"}, args[index]) {
+			index += 2
+		} else {
+			index++
+		}
+	}
+	if index >= len(args) || args[index] != "config" {
+		return ""
+	}
+	var operands []string
+	for operandIndex := index + 1; operandIndex < len(args); operandIndex++ {
+		if args[operandIndex] == "--default" {
+			operandIndex++
+		} else if !strings.HasPrefix(args[operandIndex], "-") {
+			operands = append(operands, args[operandIndex])
+		}
+	}
+	if len(operands) < 2 {
+		return ""
+	}
+	key := strings.ToLower(strings.TrimSpace(operands[len(operands)-2]))
+	if !isGitInjectionKey(key) {
+		return ""
+	}
+	return fmt.Sprintf("检测到 git config 写入可执行配置键（%s），写入后后续 git 调用即执行、无法静态核实，请切换为每次确认后再执行", key)
+}
+
+// ========== 加载器类环境变量守卫 ==========
+
+// loaderEnvKeys 是会让子进程在 argv 之外加载并执行代码的环境变量（小写）。
+var loaderEnvKeys = map[string]bool{
+	"bash_env": true, "env": true, "node_options": true, "node_path": true, "perl5opt": true, "rubyopt": true,
+	"git_config_parameters": true, "git_pager": true, "pager": true, "git_editor": true, "git_sequence_editor": true,
+	"git_external_diff": true, "editor": true, "visual": true,
+}
+
+// loaderEnvPrefixes 是同类的变量名前缀（git 配置注入三件套、git ssh、动态链接器、脚本语言加载路径）。
+var loaderEnvPrefixes = []string{"git_config_", "git_ssh", "ld_", "dyld_", "python", "perl5"}
+
+func isLoaderEnvKey(keyLower string) bool {
+	if loaderEnvKeys[keyLower] {
+		return true
+	}
+	for _, prefix := range loaderEnvPrefixes {
+		if strings.HasPrefix(keyLower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// guardLoaderEnvAssignments 拦截命令行内的加载器类变量赋值（VAR=value 前缀、export VAR=value、env VAR=value）：
+// 它们不在命令位，命令分析看不到，却能命令之外加载任意代码。
+func guardLoaderEnvAssignments(analysis commandAnalysis) error {
+	var matched []string
+	for _, key := range analysis.envAssignments {
+		if isLoaderEnvKey(key) && !containsString(matched, key) {
+			matched = append(matched, key)
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	return newToolError("PERMISSION_DENIED", "检测到注入加载器类环境变量（%s），可在命令之外加载任意代码，请切换为每次确认后再执行", strings.Join(matched, ", "))
+}
+
 func guardDangerousCommand(payload commandArguments, config internalconfig.Config) error {
 	// deny 立即拒绝；allow 仅跳过审批确认（runCommand 层），不在守卫内短路——
 	// 高危命令守卫在 auto 模式下仍需生效（对齐 Electron 端 handler 硬检查语义）。
@@ -672,8 +1403,9 @@ func guardDangerousCommand(payload commandArguments, config internalconfig.Confi
 	}
 	preview := strings.ToLower(strings.TrimSpace(payload.RawCommand + " " + payload.Command + " " + strings.Join(payload.Args, " ")))
 	// 命令名类关键词只匹配命令位置的词，避免参数、分支名、路径里出现同名子串被误拦。
+	// sudo 按命令名匹配以覆盖不带参数的 sudo（如 xargs sudo）；"sudo " 子串规则继续覆盖带参数的写法。
 	if strings.TrimSpace(config.ApprovalMode) == "auto" {
-		if matched := matchCommandName(preview, "shutdown", "reboot", "killall", "mkfs"); matched != "" {
+		if matched := matchCommandName(preview, "shutdown", "reboot", "killall", "mkfs", "sudo"); matched != "" {
 			return newToolError("PERMISSION_DENIED", "检测到高风险命令（%s），请切换为每次确认后再执行", matched)
 		}
 	}
@@ -742,6 +1474,19 @@ func guardDangerousCommand(payload commandArguments, config internalconfig.Confi
 	// Format-Volume, Stop-Computer 等）。
 	if strings.TrimSpace(config.ApprovalMode) == "auto" {
 		if err := guardWindowsDestructiveActions(payload, preview); err != nil {
+			return err
+		}
+	}
+	// 间接执行守卫：按包装命令（xargs/timeout/nice/doas/strace/watch、busybox/toybox、sh -c 等）
+	// 展开后的命令结构，检查 find -exec/-delete、git 配置注入与外部命令入口、git config 写入可执行键。
+	// 预览全文没有长度或命令数上限，分词与展开随命令规模线性开销，不存在可被占位命令耗尽的预算。
+	if strings.TrimSpace(config.ApprovalMode) == "auto" {
+		analysis := analyzeCommandStructure(preview)
+		if err := guardIndirectExecution(analysis); err != nil {
+			return err
+		}
+		// 加载器类环境变量守卫：命令行内 VAR=value 赋值不在命令位，按变量名清单拒绝。
+		if err := guardLoaderEnvAssignments(analysis); err != nil {
 			return err
 		}
 	}
