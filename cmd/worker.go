@@ -69,6 +69,15 @@ func (a *App) runWorker(ctx context.Context, args []string) error {
 	if err := rejectUnsupportedWorkerClientType(config); err != nil {
 		return err
 	}
+	// worker 由 launchd/systemd 拉起时进程环境不含登录 shell 的配置（PATH 仅系统默认目录），
+	// 先补入用户环境，任务命令才能找到用户安装的 go、rg 等工具
+	if added, err := clientruntime.LoadLoginShellEnv(ctx); err != nil {
+		if a.stderr != nil {
+			fmt.Fprintf(a.stderr, "加载登录 shell 环境失败，沿用当前进程环境: %v\n", err)
+		}
+	} else if added > 0 && a.stderr != nil {
+		fmt.Fprintf(a.stderr, "已从登录 shell 环境补入 %d 个变量\n", added)
+	}
 	config, _, err = a.ensureClientIdentity(config)
 	if err != nil {
 		return err
