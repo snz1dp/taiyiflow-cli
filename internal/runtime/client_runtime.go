@@ -1087,7 +1087,7 @@ func (r *ClientRuntime) confirmCommand(arguments map[string]any, config internal
 		return false, nil
 	}
 
-	commandPreview := commandPreview(arguments)
+	commandPreview := commandPreviewWithEnv(arguments)
 	fmt.Fprintf(r.stdout, "\n[客户端命令]\n%s\n是否执行？[y/N]: ", commandPreview)
 	answerLine, err := r.readStdinWithTimeout(r.toolConfirmTimeoutSeconds)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -2122,6 +2122,31 @@ func commandPreview(arguments map[string]any) string {
 	}
 	parts := append([]string{strings.TrimSpace(stringValue(arguments["command"]))}, argumentStringSlice(arguments, "args")...)
 	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+// commandPreviewWithEnv 在命令预览后附上调用方显式传入的环境变量名：只列名不列值（值可能是密钥）。
+// 供用户确认时查看；权限规则匹配仍使用 commandPreview。
+func commandPreviewWithEnv(arguments map[string]any) string {
+	preview := commandPreview(arguments)
+	rawEnv, _ := firstArgument(arguments, "env", "env_overrides")
+	var keys []string
+	switch typed := rawEnv.(type) {
+	case map[string]any:
+		for key := range typed {
+			keys = append(keys, strings.TrimSpace(key))
+		}
+	case map[string]string:
+		for key := range typed {
+			keys = append(keys, strings.TrimSpace(key))
+		}
+	}
+	sort.Strings(keys)
+	for index, key := range keys {
+		if key != "" {
+			return preview + "\n环境变量: " + strings.Join(keys[index:], ", ")
+		}
+	}
+	return preview
 }
 
 func policyConfirmationRequired(policy map[string]any) bool {
