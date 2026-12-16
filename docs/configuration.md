@@ -102,7 +102,8 @@ taiyiflow-cli config unset sandbox_roots     # 清空（恢复默认）
 
 | 配置项 | 默认值 | 取值 | 说明 |
 | --- | --- | --- | --- |
-| `browser_mode` | `chrome_session` | `disabled` / `chrome_session` / `isolated` | 浏览器自动化模式 |
+| `browser_mode` | `chrome_session` | `disabled` / `chrome_session` / `builtin` / `isolated` | 浏览器自动化模式；`builtin` 为桌面端内置浏览器，独立运行 CLI 时按隔离实例执行 |
+| `browser_share_mode` | `session` | `session` / `group` / `global` | 桌面端内置浏览器登录态共享范围（会话隔离 / 分组共享 / 全局共享）；仅由桌面端使用，CLI 保存配置时原样保留 |
 | `browser_permission_mode` | `ask` | `ask` / `follow_a_plan` / `skip_all_permission_checks` | 浏览器变更工具审批 |
 | `browser_channel` | `chrome` | `chrome` / `chromium` / `edge` / `brave` | 浏览器通道 |
 | `browser_executable_path` | 空 | 路径 | 自定义浏览器可执行文件 |

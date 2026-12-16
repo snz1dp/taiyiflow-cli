@@ -129,6 +129,8 @@ func browserModeDisplay(value string) string {
 		return "已禁用"
 	case internalconfig.BrowserModeChromeSession:
 		return "当前会话"
+	case internalconfig.BrowserModeBuiltin:
+		return "内置浏览器"
 	case internalconfig.BrowserModeIsolated:
 		return "隔离实例"
 	default:

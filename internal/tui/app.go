@@ -9512,6 +9512,7 @@ func configBrowserModeChoices() []ConfigChoice {
 	return []ConfigChoice{
 		{Value: internalconfig.BrowserModeDisabled, Label: "关闭", Description: "禁用浏览器自动化，并隐藏其他浏览器配置。"},
 		{Value: internalconfig.BrowserModeChromeSession, Label: "当前会话", Description: "通过浏览器扩展与本地消息链路接入当前浏览器会话。"},
+		{Value: internalconfig.BrowserModeBuiltin, Label: "内置浏览器", Description: "桌面端内置浏览器模式；独立运行 CLI 时按隔离实例执行。"},
 		{Value: internalconfig.BrowserModeIsolated, Label: "隔离实例", Description: "启动一个独立浏览器实例执行自动化操作。"},
 	}
 }

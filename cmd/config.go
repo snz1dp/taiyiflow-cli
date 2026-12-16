@@ -57,8 +57,9 @@ func (a *App) showConfigHelp() error {
 		"  backend_base_url              服务端地址，需填写完整的 HTTP 或 HTTPS 地址。",
 		"  default_flow                  默认智能体 ID；留空时启动后自动选择。",
 		"  approval_mode                 命令执行模式；可选 confirm（每次确认）、auto（自动执行）、readonly（只读模式）。",
-		"  browser_mode                  浏览器自动化模式；可选 disabled（禁用）、chrome_session（连接当前浏览器会话）、isolated（独立实例）。",
+		"  browser_mode                  浏览器自动化模式；可选 disabled（禁用）、chrome_session（连接当前浏览器会话）、builtin（桌面端内置浏览器）、isolated（独立实例）。",
 		"  browser_permission_mode       浏览器变更工具审批；可选 ask、follow_a_plan、skip_all_permission_checks。",
+		"  browser_share_mode            桌面端内置浏览器登录态共享范围；可选 session（会话隔离）、group（分组共享）、global（全局共享）。",
 		"  computer_enabled              桌面操作开关；可选 true、false。",
 		"  computer_permission_mode      桌面操作变更工具审批；可选 ask、follow_a_plan、skip_all_permission_checks。",
 		"  doc_unstructured_exts         逗号分隔扩展名；未配置时使用内置默认值，可用自定义列表覆盖。",
@@ -195,9 +196,17 @@ func assignConfigValue(config *internalconfig.Config, key string, value string) 
 	case "browser_mode":
 		normalizedMode := internalconfig.NormalizeBrowserMode(trimmedValue)
 		if strings.ToLower(trimmedValue) != normalizedMode {
-			return fmt.Errorf("browser_mode 仅支持 disabled、chrome_session、isolated")
+			return fmt.Errorf("browser_mode 仅支持 disabled、chrome_session、builtin、isolated")
 		}
 		config.Browser.Mode = normalizedMode
+	case "browser_share_mode":
+		normalizedMode := strings.ToLower(trimmedValue)
+		switch normalizedMode {
+		case internalconfig.BrowserShareModeSession, internalconfig.BrowserShareModeGroup, internalconfig.BrowserShareModeGlobal:
+			config.Browser.ShareMode = normalizedMode
+		default:
+			return fmt.Errorf("browser_share_mode 仅支持 session、group、global")
+		}
 	case "browser_permission_mode":
 		normalizedMode := internalconfig.NormalizeBrowserPermissionMode(trimmedValue)
 		if strings.ToLower(trimmedValue) != normalizedMode {
@@ -457,6 +466,8 @@ func resetConfigValue(config *internalconfig.Config, key string) error {
 		config.ApprovalMode = defaults.ApprovalMode
 	case "browser_mode":
 		config.Browser.Mode = defaults.Browser.Mode
+	case "browser_share_mode":
+		config.Browser.ShareMode = defaults.Browser.ShareMode
 	case "browser_permission_mode":
 		config.Browser.PermissionMode = defaults.Browser.PermissionMode
 	case "computer_enabled":
@@ -684,6 +695,7 @@ func renderConfigSummary(path string, config internalconfig.Config) string {
 			fmt.Sprintf("浏览器扩展接入: %s", browserExtensionSetupDisplay(config.Browser.ExtensionSetup)),
 			fmt.Sprintf("浏览器调试端点: %s", fallbackConfigValue(config.Browser.RemoteDebuggingURL, "<默认 127.0.0.1:9222>")),
 			fmt.Sprintf("浏览器 Headless: %t", config.Browser.Headless),
+			fmt.Sprintf("浏览器登录态共享（桌面端）: %s", fallbackConfigValue(config.Browser.ShareMode, internalconfig.Default().Browser.ShareMode)),
 		}
 		lines = append(lines[:7], append(browserLines, lines[7:]...)...)
 	}

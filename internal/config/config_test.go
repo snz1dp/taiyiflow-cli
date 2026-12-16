@@ -99,6 +99,8 @@ func TestNormalizeBrowserMode(t *testing.T) {
 		{input: "", expected: BrowserModeChromeSession},
 		{input: "disabled", expected: BrowserModeDisabled},
 		{input: "chrome_session", expected: BrowserModeChromeSession},
+		{input: "builtin", expected: BrowserModeBuiltin},
+		{input: " BUILTIN ", expected: BrowserModeBuiltin},
 		{input: "isolated", expected: BrowserModeIsolated},
 		{input: "ISOLATED", expected: BrowserModeIsolated},
 		{input: "unexpected", expected: BrowserModeChromeSession},
@@ -497,6 +499,87 @@ func TestManagerSaveWritesAccessTokenField(t *testing.T) {
 	}
 	if !strings.Contains(serialized, encryptedConfigValuePrefix) {
 		t.Fatalf("expected serialized config to use encrypted token marker, got %q", serialized)
+	}
+}
+
+func TestManagerSaveKeepsBrowserSectionUntouched(t *testing.T) {
+	tempDir := t.TempDir()
+	path := filepath.Join(tempDir, "taiyiflow.yaml")
+	original := "" +
+		"backend_base_url: https://snz1.cn\n" +
+		"approval_mode: confirm\n" +
+		"browser:\n" +
+		"  mode: builtin\n" +
+		"  share_mode: global\n" +
+		"  desktop_only_key: keep-me\n" +
+		"computer:\n" +
+		"  enabled: false\n"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatalf("write config failed: %v", err)
+	}
+	manager := &Manager{path: path}
+
+	config, err := manager.Load()
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	if config.Browser.Mode != BrowserModeBuiltin {
+		t.Fatalf("expected loaded browser mode %q, got %q", BrowserModeBuiltin, config.Browser.Mode)
+	}
+	config.ApprovalMode = "auto"
+	if err := manager.Save(config); err != nil {
+		t.Fatalf("save config failed: %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config failed: %v", err)
+	}
+	serialized := string(content)
+	if !strings.Contains(serialized, "approval_mode: auto") {
+		t.Fatalf("expected approval mode change to be written, got %q", serialized)
+	}
+	for _, expected := range []string{"mode: builtin", "share_mode: global", "desktop_only_key: keep-me"} {
+		if !strings.Contains(serialized, expected) {
+			t.Fatalf("expected browser section %q to be preserved, got %q", expected, serialized)
+		}
+	}
+}
+
+func TestManagerSaveWritesExplicitBrowserChange(t *testing.T) {
+	tempDir := t.TempDir()
+	path := filepath.Join(tempDir, "taiyiflow.yaml")
+	if err := os.WriteFile(path, []byte("browser:\n  mode: builtin\n  share_mode: global\n"), 0o600); err != nil {
+		t.Fatalf("write config failed: %v", err)
+	}
+	manager := &Manager{path: path}
+
+	config, err := manager.Load()
+	if err != nil {
+		t.Fatalf("load config failed: %v", err)
+	}
+	config.Browser.Mode = BrowserModeIsolated
+	if err := manager.Save(config); err != nil {
+		t.Fatalf("save config failed: %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config failed: %v", err)
+	}
+	serialized := string(content)
+	if !strings.Contains(serialized, "mode: isolated") || strings.Contains(serialized, "mode: builtin") {
+		t.Fatalf("expected explicit browser mode change to be written, got %q", serialized)
+	}
+	if !strings.Contains(serialized, "share_mode: global") {
+		t.Fatalf("expected share mode to survive explicit browser change, got %q", serialized)
+	}
+}
+
+func TestNormalizeBrowserConfigKeepsUnknownShareMode(t *testing.T) {
+	got := NormalizeBrowserConfig(BrowserConfig{ShareMode: " future_mode "})
+	if got.ShareMode != "future_mode" {
+		t.Fatalf("expected unknown share mode to be preserved, got %q", got.ShareMode)
 	}
 }
 

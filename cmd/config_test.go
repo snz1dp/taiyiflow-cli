@@ -86,6 +86,12 @@ func TestAssignAndResetBrowserConfigValues(t *testing.T) {
 	if config.Browser.Mode != internalconfig.BrowserModeIsolated {
 		t.Fatalf("expected browser mode %q, got %q", internalconfig.BrowserModeIsolated, config.Browser.Mode)
 	}
+	if err := assignConfigValue(&config, "browser_mode", "builtin"); err != nil {
+		t.Fatalf("assignConfigValue browser_mode builtin returned error: %v", err)
+	}
+	if config.Browser.Mode != internalconfig.BrowserModeBuiltin {
+		t.Fatalf("expected browser mode %q, got %q", internalconfig.BrowserModeBuiltin, config.Browser.Mode)
+	}
 	if err := assignConfigValue(&config, "browser_permission_mode", "skip_all_permission_checks"); err != nil {
 		t.Fatalf("assignConfigValue browser_permission_mode returned error: %v", err)
 	}
@@ -109,6 +115,21 @@ func TestAssignAndResetBrowserConfigValues(t *testing.T) {
 	}
 	if !config.Browser.Headless {
 		t.Fatal("expected browser headless to be enabled")
+	}
+	if err := assignConfigValue(&config, "browser_share_mode", "global"); err != nil {
+		t.Fatalf("assignConfigValue browser_share_mode global returned error: %v", err)
+	}
+	if config.Browser.ShareMode != internalconfig.BrowserShareModeGlobal {
+		t.Fatalf("expected browser share mode %q, got %q", internalconfig.BrowserShareModeGlobal, config.Browser.ShareMode)
+	}
+	if err := assignConfigValue(&config, "browser_share_mode", "everyone"); err == nil {
+		t.Fatal("expected invalid browser share mode to be rejected")
+	}
+	if err := resetConfigValue(&config, "browser_share_mode"); err != nil {
+		t.Fatalf("resetConfigValue browser_share_mode returned error: %v", err)
+	}
+	if config.Browser.ShareMode != internalconfig.Default().Browser.ShareMode {
+		t.Fatalf("expected default browser share mode %q, got %q", internalconfig.Default().Browser.ShareMode, config.Browser.ShareMode)
 	}
 	if err := resetConfigValue(&config, "browser_mode"); err != nil {
 		t.Fatalf("resetConfigValue browser_mode returned error: %v", err)

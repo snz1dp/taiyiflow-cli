@@ -54,7 +54,11 @@ const (
 	SkillAutoInstallPolicyAllow         = "allow"
 	BrowserModeDisabled                 = "disabled"
 	BrowserModeChromeSession            = "chrome_session"
+	BrowserModeBuiltin                  = "builtin"
 	BrowserModeIsolated                 = "isolated"
+	BrowserShareModeSession             = "session"
+	BrowserShareModeGroup               = "group"
+	BrowserShareModeGlobal              = "global"
 	BrowserPermissionModeAsk            = "ask"
 	BrowserPermissionModeFollowPlan     = "follow_a_plan"
 	BrowserPermissionModeSkipAll        = "skip_all_permission_checks"
@@ -205,6 +209,11 @@ type Config struct {
 	Browser                      BrowserConfig    `yaml:"browser,omitempty"`
 	Computer                     ComputerConfig   `yaml:"computer,omitempty"`
 	Skills                       SkillConfig      `yaml:"skills,omitempty"`
+
+	// browser 段由桌面端维护，含 CLI 不认识的取值与字段。Load 记录原始节点与归一化快照，
+	// Save 时浏览器配置未被显式改动则原样写回，CLI 不重写该段
+	rawBrowser     yaml.Node
+	loadedBrowser BrowserConfig
 }
 
 type BrowserConfig struct {
@@ -219,6 +228,9 @@ type BrowserConfig struct {
 	RemoteDebuggingURL     string `yaml:"remote_debugging_url,omitempty"`
 	HostIdleTimeoutSeconds int    `yaml:"host_idle_timeout_seconds,omitempty"`
 	Headless               bool   `yaml:"headless,omitempty"`
+	// 登录态共享模式由桌面端内置浏览器消费，CLI 独立运行不使用；
+	// 仅透传保存，避免 CLI 写回配置时把桌面端已选的共享范围丢掉
+	ShareMode string `yaml:"share_mode,omitempty"`
 }
 
 type ComputerConfig struct {
@@ -287,6 +299,7 @@ func Default() Config {
 			Channel:               BrowserChannelChrome,
 			ConnectTimeoutSeconds: DefaultBrowserConnectTimeout,
 			ExtensionSetup:        BrowserExtensionSetupNative,
+			ShareMode:             BrowserShareModeSession,
 		},
 		Computer: ComputerConfig{
 			Enabled:        configBoolPtr(true),
@@ -425,6 +438,8 @@ func NormalizeBrowserMode(value string) string {
 		return BrowserModeDisabled
 	case BrowserModeIsolated:
 		return BrowserModeIsolated
+	case BrowserModeBuiltin:
+		return BrowserModeBuiltin
 	default:
 		return BrowserModeChromeSession
 	}
@@ -521,6 +536,8 @@ func NormalizeBrowserConfig(value BrowserConfig) BrowserConfig {
 	value.SocketDir = strings.TrimSpace(value.SocketDir)
 	value.RemoteDebuggingURL = strings.TrimSpace(value.RemoteDebuggingURL)
 	value.HostIdleTimeoutSeconds = NormalizeBrowserHostIdleTimeoutSeconds(value.HostIdleTimeoutSeconds)
+	// 不校验取值：共享模式的新取值由桌面端定义，CLI 无法穷举，改写成默认值会覆盖桌面端的选择
+	value.ShareMode = strings.TrimSpace(value.ShareMode)
 	return value
 }
 
@@ -868,6 +885,8 @@ func (m *Manager) Load() (Config, error) {
 		config.OutputLanguage = Default().OutputLanguage
 	}
 	config.Browser = NormalizeBrowserConfig(config.Browser)
+	config.rawBrowser = rawBrowserNode(content)
+	config.loadedBrowser = config.Browser
 	config.Computer = NormalizeComputerConfig(config.Computer)
 	config.FileSearchExcludeDirs = NormalizeFileSearchExcludeDirs(config.FileSearchExcludeDirs)
 	config.PermissionRules = NormalizePermissionRules(config.PermissionRules)
@@ -900,7 +919,7 @@ func (m *Manager) Save(config Config) error {
 	serializedConfig.AccessToken = encryptedAccessToken
 	serializedConfig.PersistentToken = encryptedPersistentToken
 
-	content, err := yaml.Marshal(serializedConfig)
+	content, err := marshalConfig(serializedConfig)
 	if err != nil {
 		return fmt.Errorf("序列化配置失败: %w", err)
 	}
@@ -916,6 +935,48 @@ func (m *Manager) Save(config Config) error {
 	}
 
 	return nil
+}
+
+// rawBrowserNode 返回配置文件中 browser 段的原始映射节点，文件中没有该段时返回零值。
+func rawBrowserNode(content []byte) yaml.Node {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		return yaml.Node{}
+	}
+	if node, ok := mappingValue(&doc, "browser"); ok && node.Kind == yaml.MappingNode {
+		return *node
+	}
+	return yaml.Node{}
+}
+
+func mappingValue(doc *yaml.Node, key string) (*yaml.Node, bool) {
+	root := doc
+	if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		root = root.Content[0]
+	}
+	if root.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	pairs := root.Content
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i].Value == key {
+			return pairs[i+1], true
+		}
+	}
+	return nil, false
+}
+
+func marshalConfig(config Config) ([]byte, error) {
+	var doc yaml.Node
+	if err := doc.Encode(config); err != nil {
+		return nil, err
+	}
+	if config.rawBrowser.Kind == yaml.MappingNode && config.Browser == config.loadedBrowser {
+		if node, ok := mappingValue(&doc, "browser"); ok {
+			*node = config.rawBrowser
+		}
+	}
+	return yaml.Marshal(&doc)
 }
 
 func (m *Manager) InitDefault() (Config, error) {
